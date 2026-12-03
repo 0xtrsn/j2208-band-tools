@@ -25,7 +25,7 @@ differs. If your band advertises one of those names — or answers on the
 `fff0/fff6/fff7` GATT profile with 16-byte checksummed frames — this should
 work.
 
-**Verified on:** one Hume Band V2, firmware v0.0.3.9. Everything else in the
+**Verified on:** a Hume Band V2 (firmware v0.0.3.9) and a J2208A sold as JCVitalPro (firmware 0.6.6.8). Everything else in the
 family is an inference from the app's own model list, not something I have
 tested. Reports from other units are welcome.
 
@@ -68,7 +68,7 @@ Download stored history (no wearing required — this is the main event):
 python tools/j2208.py history AA:BB:CC:DD:EE:FF --type hr
 ```
 
-Types: `total`, `steps`, `sleep`, `hr`, `hrv`, `spo2_auto`, `temp_axil`
+Types: `total`, `steps`, `sleep`, `hr`, `hrv`, `spo2_auto`, `temp_axil`, `ppi` (pulse intervals, J2208A firmware)
 (plus `hr_dynamic`, `spo2`, `temp`, which are empty on V2 firmware). Add
 `--since 2026-07-25T00:00:00` to restrict the range; the default pulls
 everything the band holds — roughly the last 4–5 days.

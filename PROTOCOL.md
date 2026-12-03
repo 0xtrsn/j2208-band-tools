@@ -2,7 +2,11 @@
 
 Recovered from the companion app, then verified live against a physical band of
 this family — a **Hume Band V2**, advertised name
-`Hume Band V2 <last 4 hex of MAC>`, firmware v0.0.3.9.
+`Hume Band V2 <last 4 hex of MAC>`, firmware v0.0.3.9. A second family member, a **J2208A** sold as
+**JCVitalPro** (Jstyle, package `com.jstyle.jcvitalpro`), advertised name
+`J2208A <last 6 hex of MAC>`, firmware 0.6.6.8, was later verified the same way;
+differences are called out below and collected in
+[the JCVitalPro / J2208A section](#jcvitalpro--j2208a-findings-firmware-0668).
 
 Source: `com.elink.fittrackhealth.pro` ("FitTrack Health") v9.22.3
 (versionCode 5824), Play Store. Relevant code is **unobfuscated Kotlin/Java**
@@ -60,8 +64,10 @@ ships under those names to other buyers. Both generations share this data
 protocol; only firmware update differs (V1 custom, V2 Nordic DFU via `FE59`).
 
 **Practical upshot:** nothing here is specific to one brand. Any band in the
-J2208 family should answer the same commands. Only a Hume-badged V2 has
-actually been tested — the rest is inference from the model list above.
+J2208 family should answer the same commands. A Hume-badged V2 and a
+JCVitalPro-badged J2208A have been tested; the rest is inference from the model
+list above. The JCVitalPro app uses the same GATT profile, framing and opcodes
+(it is a Jstyle SDK app; the Hume app is a Flutter shell around the same SDK).
 
 ## GATT profile
 
@@ -111,11 +117,17 @@ the V2 unit actually did.
 
 | Opcode | Name | Status |
 | --- | --- | --- |
-| `0x01` | SetDeviceTime | not tested (writes to the band) |
+| `0x01` | SetDeviceTime | works — BCD `yy mm dd HH MM SS`; the vendor app sends it on every connect |
+| `0x02` | SetPersonalInfo | works — `[sex][age][height cm][weight kg][step length cm]`, see below |
+| `0x09` | real-time steps | works — `09 01` starts a stream, `09 00` stops it, see below |
+| `0x0B` | SetStepGoal | per SDK, see below (not exercised on hardware) |
+| `0x03` | SetDeviceInfo | sent by the vendor app on connect; payload not decoded |
+| `0x19` | enter activity mode | sent by the vendor app on connect (`19 05`); semantics not decoded |
 | `0x04` | GetDeviceInfo | works — units, night mode, base HR at `[9]`, brightness |
 | `0x13` | GetDeviceBatteryLevel | works — `byte[1]` = percent |
 | `0x3E` | GetDeviceName | works — ASCII from `[1]`, the 4 hex digits ending the MAC |
-| `0x4B` | GetStepGoal | works — u16 LE at `[1]`, observed 10000 |
+| `0x4B` | GetStepGoal | works — `[steps u32][exercise u16][distance u16][calories u16][sleep u16]`, see below |
+| `0x63` | PPI history | works on J2208A/JCVitalPro — pulse intervals in ms, see below |
 | `0x5A` | GPS history | no response at all |
 | `0x5C` | sport sessions | `5c ff` — empty, no sessions recorded |
 | `0x22` | GetDeviceMacAddress | works — `byte[1..6]` = MAC |
@@ -170,16 +182,19 @@ V2 band:
 | --- | --- | --- | --- | --- |
 | totals | `0x51` | 26 or 27 | see below | 6 days |
 | steps | `0x52` | 25 | u16 steps, u16 kcal/100, u16 km/100, 10 sub-counts | 226 recs |
-| sleep | `0x53` | 130-byte block | `[9]`=count, then 1 stage byte/min | 17 blocks |
+| sleep | `0x53` | 130-byte block (1-min units) or stride 34 (5-min units) | `[9]`=count, then 1 stage byte per unit | 17 blocks |
 | HR | `0x55` | 10 | u8 bpm | 480 recs, 1/10 min |
 | HRV | `0x56` | 15 | hrv, vascular age, hr, stress, sys, dia | 96 recs |
 | SpO2 | `0x66` | 10 | u8 percent | 192 recs |
 | temperature | `0x65` | 11 | u16 LE x 0.1 degC | 1148 recs, 1/5 min |
+| pulse intervals | `0x63` | variable (115 on 0.6.6.8, 123 per SDK) | u16 LE ms from +11 | see below |
 
 Daily totals (`getStepCount` picks stride 26 or 27 from packet length):
 date at `+2..+4`, then u32 LE steps `+5`, exercise `+9`, distance/100 `+13`,
 calories/100 `+17`, goal `+21` (u8 at stride 26, u16 at 27), active minutes at
-`stride-4`.
+`stride-4`. `exercise` is in **seconds**, not minutes (the SDK calls it minutes).
+The `goal` field read a small constant on the J2208A rather than the step goal;
+its meaning is unresolved, so do not use it as the goal.
 
 **Empty on V2 firmware:** `0x54` dynamic HR, `0x60` SpO2, `0x62` temperature.
 Their populated equivalents are `0x55`, `0x66` and `0x65` respectively — the
@@ -218,8 +233,37 @@ Derived instead from the shape of the recorded data across several nights:
 - The resulting proportions land inside the normal adult ranges (light 50–60%,
   deep 13–23%, REM 20–25%), which is a further consistency check.
 
-Confident, but derived rather than read from the source — cross-check against
-the app's own sleep screen if it matters.
+**Cross-checked against the vendor app** (JCVitalPro sleep screen, one full
+night, band synced the same morning): deep/light/REM minutes from codes 1/2/3
+agreed with the app's within a few minutes each, total sleep agreed within about
+a minute, and the sleep window start and end times matched exactly. So the
+mapping is now confirmed, not just plausible. Residual differences are
+unexplained (see the block layout below). Percentages in the app are of sleep
+time, not time in bed; efficiency is sleep time / time in bed.
+
+#### Sleep block layout (0x53, 130 bytes)
+
+```
+[0]=0x53 [1]=block index (0 = newest) [2]=0
+[3..7]   BCD yy mm dd HH MM      <- no seconds; byte [8] is NOT a second
+[8]      unknown (seen 0,1,2,3,4)
+[9]      count of valid bytes that follow (max 120)
+[10..]   one stage byte per minute, zero padded to 130 bytes
+```
+
+Notes from a full night:
+
+- A night is several blocks, newest first. A full block covers 120 minutes; the
+  last block of the night is short.
+- When a block is shorter than 120, the **next block starts about 8 minutes
+  after `start + count`**. Those gaps are not stage bytes. Counting them as
+  awake time brought time-in-bed and awake minutes in line with the app.
+- The stage code `5` (awake) occurs only a few minutes per night; the rest of
+  the app's awake time falls in the gaps above.
+- Occasionally the first byte after the count is not a stage code (seen `0x09`,
+  `0x1e`, `0x1f`). Meaning unknown; it appears to be counted in `[9]`. Treat it
+  as a non-stage byte.
+- Stride-34 sleep records (other firmware) use **5-minute** units, not 1-minute.
 
 ### `0x28` — measurement
 
@@ -316,6 +360,10 @@ raise history resolution.
    enabled: 2 = on, 0 = off
 ```
 
+The JCVitalPro app writes mask `0x7f` (seven days) with the 00:00–23:59 window;
+`0xff` and `0x7f` both behave as every day. To avoid changing it, write back
+the mask the band reported.
+
 To read, send `2b <metric>`. `BleSDK.SetAutomatic` always writes a full-day
 00:00–23:59 / all-days window, so the window and mask fields appear fixed in
 practice, but the firmware stores whatever you send.
@@ -368,11 +416,93 @@ what they carry:
 
 Trust the payload, not the constant name.
 
+## JCVitalPro / J2208A findings (firmware 0.6.6.8)
+
+Verified on a physical J2208A (JCVitalPro), including by capturing the vendor
+app's traffic with Android's Bluetooth HCI snoop log. Everything else in this
+document applies unchanged: same GATT profile, framing, history paging.
+
+### `0x63` — pulse-to-pulse (RR/PPI) intervals
+
+History type like the others (`63 00 00 <BCD time>` request). Each record:
+
+```
+[0]=0x63  [1..2]=record index (u16 LE)  [3..8]=BCD yy mm dd HH MM SS
+[9],[10]  header bytes, meaning unknown
+[11..]    u16 LE intervals in milliseconds; 0 = unused slot
+```
+
+The SDK documents 123-byte records (56 intervals). This firmware sends **115
+bytes (52 intervals)**, so record boundaries are found by scanning for the next
+`63 <index+1> 00 <valid BCD time>` rather than by stride. Values fall in a
+plausible heartbeat range (roughly 500–1000 ms), making this the raw material
+for HRV. A first record can contain runs of one repeated value that look like
+filler. `tools/j2208.py history --type ppi` implements the parse.
+
+### `0x02` — personal info
+
+```
+02 [sex] [age years] [height cm] [weight kg] [step length cm, optional]
+```
+
+`sex`: 0 = female, 1 = male (per the SDK). Values are plain integers, not BCD.
+The band stores **age**, not date of birth; the app computes it. The band acks
+with `02 00 .. <checksum>`. Whether the band needs these at all (versus the app
+computing calories itself) is not established.
+
+### `0x4B` / `0x0B` — goals
+
+`0x4B` returns, little-endian:
+
+```
+4b [steps u32] [exercise u16] [distance u16] [calories u16] [sleep u16]
+```
+
+Units per the SDK: exercise minutes, distance km, calories kcal, sleep minutes.
+Factory default read back as steps = 10000 and zeros for the rest. `0x0B`
+writes the same layout. The write was **not** exercised on hardware: the
+vendor app never sent it in captures (its goal edits did not persist), so the
+write frame is verified only against the SDK and the read layout.
+
+### `0x09` — real-time steps (stream)
+
+`09 01 [withTemp]` **starts** a stream of notifications; `09 00` stops it. It is
+not a one-shot read. Reply layout (checked against the daily totals):
+
+```
+[1..4]   steps u32        [5..8]  calories/100 u32   [9..12] distance/100 u32
+[13..16] exercise seconds [17..20] active minutes
+[21] HR  [22..23] temperature x0.1 degC u16 LE  [24] SpO2
+```
+
+### HRV records (`0x56`) — verification
+
+For a full night the first payload byte (`hrv`) had the same mean and minimum
+as the vendor app's sleep HRV panel, so it is HRV in **milliseconds**. HR (`0x55`)
+and SpO2 (`0x66`) over the same night also matched the app's averages and
+minimums. The app's whole-day HRV average and maximum did not match the
+band's records for that date exactly (different day window or smoothing).
+The remaining fields (`vascular_aging`, `hr`, `stress`, `bp_sys`, `bp_dia`)
+are still **unverified**: the last two look like blood-pressure-sized numbers,
+but the app's derived stress and blood-pressure screens may be computed
+app-side from other inputs.
+
+### Vendor-app behaviour worth knowing
+
+- It writes with Write Request (with response); the tools here prefer
+  write-without-response, which the band also accepts.
+- Several of its scores (strain, recovery, balance, stress, blood-pressure
+  insight, sleep score) are app-computed, not band fields.
+- Goals and some profile edits did not persist in the app version tested.
+
 ## Not yet done
 
-- Remaining write commands (set time, personal info, alarms) are decoded in
-  `BleSDK` but untested, since they modify device state. `0x2A`
-  (SetAutomatic) is the only write exercised so far.
+- Write commands exercised so far: `0x2A` (SetAutomatic). Set-time and
+  personal-info frames were decoded from captured vendor-app traffic. The goal
+  write (`0x0B`) and alarms are untested.
+- Meaning of: `0x03`, `0x19`, `0xBA`, the `0x63` header bytes, the stray first
+  byte in some sleep blocks, the totals `goal` field, and the scale of the
+  `stress` and blood-pressure fields in `0x56`.
 - `0x99` mode-byte variants — `OpenECGPPG(i, i2)` takes a second argument
   that may be a sample rate; only `i2 = 0` was tried.
 - How far back history goes before it rolls over (~4–5 days observed, not
