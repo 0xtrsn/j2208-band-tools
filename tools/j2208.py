@@ -87,6 +87,8 @@ HISTORY = {
     "temp":      {"op": 0x62, "stride": 11, "fields": "u16x0.1"},
     "temp_axil": {"op": 0x65, "stride": 11, "fields": "u16x0.1"},
     "spo2_auto": {"op": 0x66, "stride": 10, "fields": "u8"},
+    # Pulse-to-pulse (RR) intervals in ms. Variable record length: see parse_ppi.
+    "ppi":       {"op": 0x63, "stride": 0, "fields": "ppi"},
 }
 
 MODE_START = 0
@@ -103,11 +105,12 @@ def unbcd(byte: int) -> int:
     return ((byte >> 4) & 0x0F) * 10 + (byte & 0x0F)
 
 
-def record_datetime(rec: bytes, date_only: bool = False) -> str | None:
+def record_datetime(rec: bytes, date_only: bool = False, minutes_only: bool = False) -> str | None:
     """BCD timestamp inside a history record.
 
     Normal records carry yy.mm.dd HH:MM:SS at +3..+8. Daily-total records
-    (0x51) are date-only and sit at +2..+4.
+    (0x51) are date-only and sit at +2..+4. Sleep blocks (0x53) carry only
+    yy.mm.dd HH:MM at +3..+7; byte +8 is not a second (minutes_only=True).
     """
     if date_only:
         if len(rec) < 5:
@@ -118,10 +121,14 @@ def record_datetime(rec: bytes, date_only: bool = False) -> str | None:
         if len(rec) < 9:
             return None
         yy, mm, dd, hh, mi, ss = (unbcd(b) for b in rec[3:9])
+        if minutes_only:
+            ss = 0
     if not (1 <= mm <= 12 and 1 <= dd <= 31 and hh < 24 and mi < 60 and ss < 60):
         return None
     if date_only:
         return f"20{yy:02d}-{mm:02d}-{dd:02d}"
+    if minutes_only:
+        return f"20{yy:02d}-{mm:02d}-{dd:02d}T{hh:02d}:{mi:02d}"
     return f"20{yy:02d}-{mm:02d}-{dd:02d}T{hh:02d}:{mi:02d}:{ss:02d}"
 
 
@@ -371,8 +378,9 @@ def totals_stride(n: int) -> int:
     return 27
 
 
-# Derived from sleep architecture across 4 nights (onset stage, deep-sleep
-# latency ~20 min, REM latency >80 min). See PROTOCOL.md.
+# Derived from sleep architecture, then cross-checked against the vendor app's
+# sleep screen for a full night (stage totals agree within a few minutes).
+# See PROTOCOL.md.
 SLEEP_STAGES = {1: "deep", 2: "light", 3: "rem", 5: "awake"}
 
 
@@ -386,18 +394,65 @@ def parse_sleep_packet(data: bytes) -> list[dict] | None:
     count = data[9]
     stages = list(data[10 : 10 + count])
     mins = {name: 0 for name in ("deep", "light", "rem", "awake")}
+    other = 0
     for v in stages:
         name = SLEEP_STAGES.get(v)
         if name:
             mins[name] += 1
+        else:
+            # Occasionally the first byte after the count is not a stage code
+            # (seen: 0x09, 0x1e, 0x1f). Meaning unknown; kept out of the totals.
+            other += 1
     return [{
-        "device_time": record_datetime(data),
+        # Bytes +3..+7 are yy mm dd HH MM; +8 is not seconds.
+        "device_time": record_datetime(data, minutes_only=True),
         "raw": data.hex(),
         "unit_minutes": 1,
+        "header_byte8": data[8],
         "count": count,
+        "non_stage_bytes": other,
         **{f"{k}_min": v for k, v in mins.items()},
         "stages": stages,
     }]
+
+
+def parse_ppi(data: bytes) -> list[dict]:
+    """0x63 pulse-interval records: [0]=0x63 [1..2]=record index, [3..8]=BCD
+    time, [9],[10]=header (meaning unknown), then u16 LE intervals in ms from
+    +11; 0 marks unused slots.
+
+    Record length is not fixed: the SDK says 123 bytes (56 intervals) but a
+    JCVitalPro/J2208A on firmware 0.6.6.8 sends 115 (52 intervals). Boundaries
+    are therefore found from the headers: the next record starts at the next
+    `63 <index+1> 00 <valid BCD time>`.
+    """
+    def is_header(p: int, idx: int) -> bool:
+        return (p + 9 <= len(data) and data[p] == 0x63 and data[p + 1] == idx
+                and data[p + 2] == 0 and record_datetime(data[p : p + 9]) is not None)
+
+    out, start = [], 0
+    while len(data) - start >= 11:
+        index = data[start + 1]
+        nxt = start + 11
+        while nxt + 9 <= len(data) and not is_header(nxt, (index + 1) & 0xFF):
+            nxt += 1
+        end = nxt if nxt + 9 <= len(data) else min(len(data), start + 11 + 2 * 56)
+        rec = data[start:end]
+        iv = []
+        for i in range(11, len(rec) - 1, 2):
+            v = u16le(rec, i)
+            if v == 0 or len(iv) >= 56:
+                break
+            iv.append(v)
+        out.append({
+            "device_time": record_datetime(rec), "raw": rec.hex(), "index": index,
+            "header9": rec[9], "header10": rec[10], "n": len(iv),
+            "intervals_ms": iv,
+        })
+        if end >= len(data):
+            break
+        start = end
+    return out
 
 
 def parse_records(
@@ -533,7 +588,10 @@ async def cmd_history(args) -> int:
         s.close()
 
     rows = []
-    for pkt in packets:
+    if fields == "ppi":
+        # Records can straddle notifications, so parse the concatenated stream.
+        rows.extend(parse_ppi(b"".join(packets)))
+    for pkt in ([] if fields == "ppi" else packets):
         if fields == "sleep":
             block = parse_sleep_packet(pkt)
             if block is not None:
@@ -563,7 +621,7 @@ async def cmd_history(args) -> int:
               f"{max(r['device_time'] for r in dated)}")
     print(f"  csv  -> {out_path}")
     print(f"  raw  -> {out_path.with_suffix('.jsonl')}")
-    if stride == 0:
+    if stride == 0 and fields != "ppi":
         print("  (no stride known for this type - inspect the raw hex)")
     return 0
 
