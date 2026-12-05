@@ -633,6 +633,63 @@ carries a position** (the band has no GPS: `0x5A` never answers).
   running both send `00`: the GPS part is phone-side and the band never learns about it. The band
   accepts any of them (every reply is `19 01`); other types are untried. `19 03` resumes after a
   pause. After a session `19 05` answers `19 00 <last sport type>` (`19 00 01` after cycling).
+- **Sport codes** (byte 2), taken by starting every sport in the vendor app's list in turn (43 starts,
+  43 `16 06 01` replies, all answered the same way). The code order follows the app's list order:
+
+  | code | sport |
+  |---|---|
+| `00` | Running |
+| `01` | Cycling |
+| `02` | Badminton |
+| `03` | Football |
+| `04` | Tennis |
+| `07` | Dancing |
+| `08` | Basketball |
+| `09` | Walking |
+| `0a` | Weightlifting |
+| `0b` | Cricket |
+| `0c` | Hiking |
+| `0d` | Workout |
+| `0e` | Table Tennis |
+| `0f` | Jump Rope |
+| `10` | Sit-ups |
+| `11` | Volleyball |
+| `18` | Handball |
+| `19` | Baseball |
+| `1a` | Field Hockey |
+| `1b` | Fencing |
+| `1d` | Boxing |
+| `1e` | Mixed Martial Arts |
+| `1f` | Wrestling |
+| `20` | Javelin Throw |
+| `22` | Pole Vault |
+| `23` | High Jump |
+| `24` | Rowing |
+| `25` | Sailing |
+| `26` | Rowing (kayak/canoe icon) |
+| `27` | Balance Beam |
+| `28` | Artistic Gymnastics |
+| `29` | Long Jump |
+| `2a` | Shot Put |
+| `2b` | Hammer Throw |
+| `2c` | Trampoline |
+| `2d` | Rings |
+| `2e` | Pommel Horse |
+| `2f` | Horizontal Bar |
+| `30` | Triathlon |
+| `31` | Bowling |
+| `32` | Skiing |
+| `33` | Ice Skating |
+| `34` | Treadmill |
+| `35` | Spinning |
+
+  Codes not seen: `05`, `06`, `12`-`17`, `1c`, `21` and everything above `35` (probably the app's
+  main-screen sports and ones it doesn't list). The list had one spot the screenshots didn't show,
+  between Jump Rope and Sit-ups; `0f` was started twice, so either Jump Rope was repeated or that
+  hidden entry shares the code. Indoor and GPS running are both `00`; `00` and `01` come from the
+  earlier capture.
+- The app sends `19 03` about 6 s after every start (and again after a pause), so `19 03` is
+  best read as "resume / go" rather than only "resume after pause".
 - `16 08` / `16 06` are band-originated event notifications; meaning undecoded.
 
 ## Not yet done
