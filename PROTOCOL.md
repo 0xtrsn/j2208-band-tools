@@ -275,6 +275,33 @@ Notes from a full night:
   as a non-stage byte.
 - Stride-34 sleep records (other firmware) use **5-minute** units, not 1-minute.
 
+#### Sleep: what a second night showed (Dec 3-4, blocks + `0x55` HR + `0x56` HRV)
+
+Heart rate and HRV for a night are **not** in a separate sleep record: they come from the normal
+`0x55` and `0x56` histories, and line up with the `0x53` stages by timestamp. Over 02:04-06:25:
+
+| Stage | HR records | mean HR | min HR | mean HRV |
+| --- | --- | --- | --- | --- |
+| deep | 20 | 52.4 | 50 | 36.7 ms |
+| light | 35 | 54.6 | 48 | 40.3 ms |
+| REM | 6 | 53.2 | 50 | 34.3 ms |
+| awake | 1 | 72 | 72 | - |
+
+- **The gap between blocks is awake.** Blocks ended 05:12/05:13 and the next began 05:20. HR in
+  that hole read 72, 72 and 97 bpm (asleep: 48-58), and the user got up at 06:25, where HR read 97
+  then 108. This supports counting the ~7-8 minute gap as awake, not just "it matched the app".
+- **The stray byte (`0x1e`) appears at the start of a block that begins a sleep episode**: the
+  first block of the night, and the block right after the wake gap. The block that continues
+  directly from the previous one (04:03, no gap) has none. Earlier nights fit the same pattern
+  except one block. Its meaning (`0x1e`, `0x09`, `0x1f` seen) is still unknown. Falling-asleep
+  latency in minutes is a guess, not evidence.
+- **`count` and the data disagree by 1-2 bytes.** Blocks of 65 and 69 declared stages held 66 and
+  70 non-zero stage bytes. We keep `count`, so the last stage of a block can be dropped (about a
+  minute). Unresolved: it needs a night checked minute by minute against the vendor app.
+- **Header byte 8** read 1, 4 and 2 on the three blocks. No relation to stage, count or HR found.
+- REM HR was not higher than light or deep sleep here, and only 6 records fall in REM, so HR
+  alone can't be used to confirm REM.
+
 ### `0x28` — measurement
 
 Request, from `BleSDK.StartDeviceMeasurementWithHrv(start, openPPG, openPPI)`:
