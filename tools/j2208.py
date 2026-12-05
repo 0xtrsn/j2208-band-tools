@@ -67,6 +67,9 @@ OPCODE_NAMES = {
     OP_ECG_DATA: "ecg_raw",
     OP_PPG_DATA: "ppg_raw",
     0x12: "factory_reset",
+    0x16: "workout_event",
+    0x18: "workout_data",
+    0x19: "workout",
     0x23: "set_alarm",
     0x25: "set_sedentary",
     0x26: "sedentary",
@@ -880,6 +883,53 @@ async def cmd_send(args) -> int:
     return 0
 
 
+async def cmd_workout(args) -> int:
+    """Start a workout on the band, poll it, then stop it - no vendor app.
+
+    Frames (inferred from a vendor-app capture): 19 01 start, 17 poll (~1/s, the
+    band answers with a 20-byte 18 frame), 19 02 pause, 19 04 stop, 19 05 state
+    (reply 19 00 idle / 19 01 + BCD start time). Ctrl-C stops the workout cleanly.
+    """
+    out = Path(args.out) if args.out else Path("captures") / time.strftime("workout_%Y%m%d_%H%M%S.jsonl")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    last = {"body": None}
+
+    def show(raw: bytes):
+        if raw[0] == 0x18 and len(raw) >= 20:
+            body = raw[1:10] + raw[11:19]            # byte 10 is a seconds counter
+            if body != last["body"]:
+                last["body"] = body
+                print(f"  18 data  t={raw[10]:>4}s  {raw.hex()}")
+        else:
+            print(f"  <- {decode(raw)['kind']:<14} {raw.hex()}")
+
+    async with BleakClient(args.address, timeout=args.timeout) as client:
+        print(f"connected: {client.address}\nlogging to {out}")
+        s = Session(client, out)
+        s.quiet = True
+        s.on_packet = show
+        await s.setup()
+        try:
+            await s.send("state", frame(0x19, 5), wait=1.0)
+            print(f"starting workout; polling for {args.seconds:.0f}s (Ctrl-C ends it early)")
+            await s.send("start", frame(0x19, 1), wait=0.5)
+            end = time.monotonic() + args.seconds
+            while time.monotonic() < end:
+                await s.send("poll", frame(0x17), wait=1.0)
+        finally:
+            print("stopping workout")
+            try:
+                await asyncio.shield(s.send("pause", frame(0x19, 2), wait=1.0))
+                await asyncio.shield(s.send("stop", frame(0x19, 4), wait=2.0))
+                await asyncio.shield(s.send("state", frame(0x19, 5), wait=1.5))
+                await client.stop_notify(CHAR_NOTIFY)
+            except Exception as exc:  # band may already be gone
+                print(f"stop sequence incomplete: {exc!r} - end it with the band's own button")
+            s.close()
+            print(f"{len(s.records)} notifications saved to {out}")
+    return 0
+
+
 async def cmd_listen(args) -> int:
     """Passive: enable notify, send nothing. Shows unsolicited traffic."""
     jsonl = Path(args.out) if args.out else None
@@ -957,6 +1007,13 @@ def main() -> int:
     sd.add_argument("--out", default=None)
     sd.add_argument("--timeout", type=float, default=20.0)
     sd.set_defaults(func=cmd_send)
+
+    wk = sub.add_parser("workout", help="start a workout, poll it, then stop it (no vendor app)")
+    wk.add_argument("address", type=str)
+    wk.add_argument("--seconds", type=float, default=600.0)
+    wk.add_argument("--out", default=None)
+    wk.add_argument("--timeout", type=float, default=40.0)
+    wk.set_defaults(func=cmd_workout)
 
     ls = sub.add_parser("listen", help="passively log notifications")
     ls.add_argument("address", type=str)
