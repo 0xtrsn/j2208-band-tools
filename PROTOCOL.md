@@ -121,6 +121,10 @@ the V2 unit actually did.
 | `0x02` | SetPersonalInfo | works — `[sex][age][height cm][weight kg][step length cm]`, see below |
 | `0x09` | real-time steps | works — `09 01` starts a stream, `09 00` stops it, see below |
 | `0x0B` | SetStepGoal | per SDK, see below (not exercised on hardware) |
+| `0x23` | SetAlarm | **works** — 41-byte long frame, see [Reminders](#reminders--alarms-and-sedentary-alert) |
+| `0x25` | SetSedentary | **works** — see [Reminders](#reminders--alarms-and-sedentary-alert) |
+| `0x26` | GetSedentary | **works** — same layout as `0x25` |
+| `0x57` | alarm table | **works** — `57 00` reads, `57 99` deletes |
 | `0x03` | SetDeviceInfo | sent by the vendor app on connect; payload not decoded |
 | `0x19` | enter activity mode | sent by the vendor app on connect (`19 05`); semantics not decoded |
 | `0x04` | GetDeviceInfo | works — units, night mode, base HR at `[9]`, brightness |
@@ -495,11 +499,65 @@ app-side from other inputs.
   insight, sleep score) are app-computed, not band fields.
 - Goals and some profile edits did not persist in the app version tested.
 
+## Reminders — alarms and sedentary alert
+
+Decoded from two btsnoop captures of the vendor app in which every field was
+changed one at a time with a known value, then cross-checked against the band's
+own read-back. The band vibrates for both (the alarm was confirmed: the 1 Hz
+`0x09` realtime stream went silent for ~22 s starting at the alarm time). The
+sedentary alert has **not** yet been seen to fire.
+
+**Days mask** (both features): one byte, **bit 0 = Sunday … bit 6 = Saturday**.
+`0x7F` every day, `0x3E` Mon–Fri, `0x0F` Sun–Wed, `0x30` Thu+Fri, `0x41` Sat+Sun.
+**Times are BCD; counts are plain binary.**
+
+### `0x25` write / `0x26` read — sedentary alert
+
+Normal 16-byte frame:
+
+```
+25 [startH][startM] [endH][endM] [days] [cycle min] [min steps] [enable]
+    BCD      BCD     BCD   BCD    mask    binary      binary      0 / 1
+```
+
+Vendor default: `25 09 00 18 00 7f 5a 64 00` (09:00–18:00, every day, 90 min,
+100 steps, off). Set to 08:00–17:00, Sun–Wed, 80 min, 150 steps, on:
+`25 08 00 17 00 0f 50 96 01`. `0x26` returns the identical layout with `26` as
+the opcode (verified byte for byte against what was written). Ack: `25 00 …`.
+`cycle` and `min steps` are one byte each, so they cap at 255.
+
+### `0x23` write / `0x57` read / `0x57 99` delete — alarms
+
+The write is a **41-byte long frame**, not 16 bytes. It needs an MTU above 41
+(the vendor app negotiates 153):
+
+```
+23 [01][00] [enable] [type] [hour][min] [days]  00 × 31  23 ff
+    └ slot? ┘  0/1            BCD   BCD   mask
+```
+
+- `type`: `01` = default (app's unnamed default), `02` = Take medicine,
+  `03` = Drink water. The app offers more types; they were not enumerated.
+- The trailer `23 ff` is a **constant end marker, not a checksum** (the byte sum
+  differs per frame; the trailer never does).
+- The first two bytes were `01 00` in every capture. Probably an alarm id/slot,
+  but only one alarm was ever stored, so this is **unproven**.
+- "Turn off" is the same write with `enable = 00`. Default repeat is Mon–Fri.
+- Ack: `23 00 23 ee`.
+- Read: `57 00` → `57 00 00 [same 7-byte record] 00 … 57 ff`. With **no alarm
+  stored** the band answers just `57 ff`: that is "empty", not a rejection.
+- Delete: `57 99 00 … f0`; the band echoes it. The frame has no index, so it is
+  not known whether it deletes one alarm or the whole table.
+- The vendor app sends `72 00` right after every `57 00` read; it is never
+  answered and is undecoded.
+
 ## Not yet done
 
 - Write commands exercised so far: `0x2A` (SetAutomatic). Set-time and
   personal-info frames were decoded from captured vendor-app traffic. The goal
-  write (`0x0B`) and alarms are untested.
+  write (`0x0B`) is untested. Alarm (`0x23`) and sedentary (`0x25`) frames are
+  decoded from vendor-app captures but have not been *sent by our own code* to
+  a band; see the open questions under Reminders.
 - Meaning of: `0x03`, `0x19`, `0xBA`, the `0x63` header bytes, the stray first
   byte in some sleep blocks, the totals `goal` field, and the scale of the
   `stress` and blood-pressure fields in `0x56`.
