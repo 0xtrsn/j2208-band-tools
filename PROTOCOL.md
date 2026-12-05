@@ -574,25 +574,51 @@ alarms, edited two and deleted five.
 The vendor app sends `72 00` right after every `57 00` read; it is never
 answered and is undecoded.
 
-## Unlink and factory reset (observed, partly unconfirmed)
+## Factory reset, unlink and workout mode
 
-From a vendor-app capture (JCVitalPro 2.0.7.6) where the app's **unpair** was
-tapped 3 times, then **factory reset** twice, with the band **on its charger**:
+From vendor-app captures (JCVitalPro 2.0.7.6, fw 0.6.6.8).
 
-- **Unpair sent nothing over BLE.** The only writes in the capture were the usual
-  connect traffic. No new opcode appeared, so unpair looks app-side only (consistent with
-  it "never working"): there is no band command to replay.
-- **Factory reset is very probably `0x12`.** An empty frame, `12 00 … 00 12`, was sent
-  **exactly twice**, matching two taps, and the band echoed it back. **Unconfirmed**: the
-  band normally reboots on reset but did nothing while charging, and every history read
-  before and after returned byte-identical data, so nothing was wiped. Treat `0x12` as
-  destructive; do not send it to a band you care about. Eskara's frame-safety refuses it.
-- **While on the charger the band refuses activity commands.** `19 05` and `09 01` were
-  answered with `a9 00 … a9` instead of their usual reply, and no realtime stream started.
-  The `0x13` battery reply read `13 64 00 41 63 01`: 100%, with byte 5 = `01` where earlier
-  captures off the charger had `00`. That byte may be a charging flag (a guess).
-- **The vendor app does not delete history after a sync.** Six syncs in this capture
-  returned byte-identical `0x51`–`0x66` data.
+### `0x12` — factory reset (confirmed)
+
+`12 00 … 00 12`, no arguments; the band echoes it. **Destructive. Do not send it to a band
+you care about.** Captured twice: once on the charger (the band did nothing: no reboot, history
+unchanged across the next six syncs) and once **off the charger**, where the band powered down.
+After that reset every history read came back empty: `0x52` steps, `0x53` sleep, `0x55` HR,
+`0x56` HRV, `0x65` skin temperature and `0x66` SpO₂ answered `xx ff`, and `0x51` daily totals
+returned a record of zeros. **Not wiped:** `0x63` PPI history (byte-identical before and after),
+the MAC and the firmware version. Whether alarms, the sedentary alert, goals, personal info and
+the automatic-monitoring intervals revert to defaults was **not** read back in that capture.
+
+The vendor app does not re-send personal info (`0x02`) after a reset, only the usual connect
+traffic (`0x01` set-time and so on), so those values may need re-entering.
+
+### Unlink / unpair
+
+Tapped repeatedly, on and off the charger: **no BLE traffic at all**, no new opcode. Unlink is
+app-side only; there is no band command to replay.
+
+### Charging
+
+While on the charger the band answers `19 05` and `09 01` with `a9 00 … a9` instead of their
+usual replies, and no realtime stream starts. The `0x13` battery reply carries a flag in byte 5:
+`00` on every capture taken off the charger, `01` whenever the band was charging
+(`13 64 00 41 63 01`). Treat it as a charging flag (inferred from three captures).
+
+### `0x19` / `0x17` / `0x18` / `0x16` — workout mode (inferred)
+
+The vendor app's "activity" section. The phone supplies location; **nothing in this BLE traffic
+carries a position** (the band has no GPS: `0x5A` never answers).
+
+- `19 01` starts a session. The band replies `19 01 [yy mm dd HH MM SS BCD]`, the session's start
+  time, plus `16 06 01` and `16 08 00` events.
+- `19 02` and `19 04` were sent later in each session (the app's pause/stop taps; which is which
+  was not labelled). Each is answered `19 01 …`; `19 04` is followed by `16 06 00`.
+- `19 05` is the on-connect query already described; reply `19 00 … 19`.
+- While a session runs the app polls `17 00 … 17` about once a second and the band answers `18`
+  frames. Byte 10 counts up with elapsed seconds (14 at +14 s, 27 at +27 s); the session ends with
+  `18 ff … 17`. The other fields stayed zero in a stationary test, so step, heart-rate and distance
+  fields (if any) are undecoded.
+- `16 08` / `16 06` are band-originated event notifications; meaning undecoded.
 
 ## Not yet done
 
