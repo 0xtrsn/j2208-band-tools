@@ -137,7 +137,7 @@ the V2 unit actually did.
 | `0x4B` | GetStepGoal | works — `[steps u32][exercise u16][distance u16][calories u16][sleep u16]`, see below |
 | `0x63` | PPI history | works on J2208A/JCVitalPro — pulse intervals in ms, see below |
 | `0x5A` | GPS history | no response at all |
-| `0x5C` | sport sessions | `5c ff` — empty, no sessions recorded |
+| `0x5C` | sport sessions | **works** — `5c ff` empty until a workout has run, then 22-byte records, see [workout mode](#factory-reset-unlink-and-workout-mode) |
 | `0x22` | GetDeviceMacAddress | works — `byte[1..6]` = MAC |
 | `0x27` | GetDeviceVersion | works — see below |
 | `0x2A` | SetAutomatic | works — sets the band's own logging interval |
@@ -626,11 +626,30 @@ carries a position** (the band has no GPS: `0x5A` never answers).
   |---|---|
   | 1 | heart rate, bpm (0 for the first ~18 s while the sensor locks, then 66-90 in the test) |
   | 2-5 | step count, u32 LE (0 → 19 over a short walk) |
-  | 6-9 | float32 LE, climbs over time (1.0, 2.0, 3.0 about every 9 s while walking): calories, kcal (unconfirmed) |
+  | 6-9 | float32 LE: calories, kcal (cross-checked, see below) |
   | 10-13 | elapsed seconds, u32 LE |
   | 14-17 | float32 LE, 0.00708 once steps reached 14, then unchanged: distance, km (unconfirmed) |
 
-  A longer, steadier walk is needed to pin the two floats' units. The band keeps no GPS: nothing
+  **Units cross-checked.** After a 264 s walk the `0x09` daily-total frame (already verified against
+  the vendor app) read 250 steps, 5.78 kcal and 0.11 km for the day, and the workout's last `0x18`
+  frame read 163 steps, 3.547 kcal and 0.0736 km. Per step that is 0.0231 vs 0.0218 kcal and 0.44 vs
+  0.45 m, so the floats are kcal and km. The distance is steps times the stride, not a measurement.
+
+  **Stored session (`0x5C`).** When a workout stops the band keeps a record, and `5c 00 00 00` reads it
+  back (it was `5c ff`, empty, before any workout). One 22-byte record per session, then `5c ff`:
+
+  | bytes | meaning |
+  |---|---|
+  | 0-5 | start `yy mm dd HH MM SS`, BCD (read back `26 12 05 01 02 11` = the moment `19 01` was sent) |
+  | 6 | sport (one sample, run = 0) |
+  | 7 | max heart rate (read 86 = the highest HR in the poll stream) |
+  | 8-9 | duration in seconds, u16 (264 = the last `0x18` elapsed counter) |
+  | 10-13 | steps u32 (163) |
+  | 14-17 | calories float32 (3.547, identical to the last `0x18` frame) |
+  | 18-21 | zero in the one record seen (the live distance was not stored) |
+
+  The `19 05` reply when idle carries the last sport (`19 00 03` right after a football test).
+ The band keeps no GPS: nothing
   in these frames is a position.
 - **Sport type** is byte 2 of the `19 01` start frame, and the app repeats it on pause and stop
   (`19 02 09`, `19 04 09`). Seen: `00` run, `01` cycling, `09` walking. Indoor and outdoor/GPS
@@ -705,10 +724,10 @@ code on the band: `0x2A` intervals, the `0x26`/`0x57`/`0x4B` reads, and the whol
 
 Open, in rough order of usefulness:
 
-- **Workout floats.** `0x18` bytes 6-9 and 14-17 behave like calories (kcal) and distance (km) but
-  the units are inferred from short walks and cycling; compare against a longer walk with a known
-  distance. Whether `0x5C` (sport sessions) now holds the sessions we ran on the band is untested
-  (it answered empty before any workout). `16 08 00/01` is unexplained.
+- **Workout details.** The `0x5C` stored-session record is decoded from a single session: the sport
+  byte and the four trailing zero bytes need more records (try a cycling or walking session, and
+  read `0x5C` after each). Several sessions in one read, and whether the stored list ever fills,
+  are unseen. `16 08 00/01` is unexplained.
 - **Sport codes never seen:** `05`, `06`, `12`-`17`, `1c`, `21` and anything above `35`; plus whether
   `0f` appears twice in the app's list or Jump Rope was started twice.
 - **Settings never captured:** units, wrist-raise, do-not-disturb, call/message alerts, find-band,
@@ -726,6 +745,6 @@ Open, in rough order of usefulness:
 - How far back history goes before it rolls over (~4-5 days observed, not bounded precisely).
 
 Closed off by testing: raw PPG (`0x3A`) and ECG waveform are not implemented on this firmware;
-`0x5A` GPS returns nothing (the phone supplies location for GPS sports); the unpair button sends no
+`0x5A` GPS returns nothing (the phone supplies location for GPS sports); `0x5C` is the sport history and now returns stored workouts; the unpair button sends no
 BLE traffic at all; `0x190e` is unused vendor leftover; `0x27` is version + build date; sleep stage
 codes are deep/light/REM/awake = 1/2/3/5.

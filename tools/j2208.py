@@ -76,6 +76,7 @@ OPCODE_NAMES = {
     0x26: "sedentary",
     0x4B: "step_goal",
     0x57: "alarms",
+    0x5C: "sport_history",
 }
 
 # Sport types for the 0x19 workout frames (byte 2), from the vendor app's list in capture order.
@@ -191,6 +192,32 @@ def decode_workout_data(data: bytes) -> dict | None:
         "elapsed_s": int.from_bytes(data[10:14], "little"),
         "float_b": round(struct.unpack("<f", data[14:18])[0], 5),   # distance (km)?
     }
+
+
+def decode_sport_records(data: bytes) -> list[dict] | None:
+    """0x5C reply: 3 header bytes, then 22-byte workout records, then `5c ff`.
+
+    Record: [date yy mm dd BCD][time HH MM SS BCD][sport][max HR][duration s u16]
+            [steps u32][calories float32][4 bytes, 0 in the one record seen].
+    """
+    if len(data) < 5 or data[0] != 0x5C:
+        return None
+    out = []
+    off = 3
+    while off + 22 <= len(data) - 2:
+        r = data[off:off + 22]
+        y, mo, d, hh, mi, ss = (unbcd(b) for b in r[:6])
+        out.append({
+            "start": f"20{y:02d}-{mo:02d}-{d:02d} {hh:02d}:{mi:02d}:{ss:02d}",
+            "sport": SPORTS.get(r[6], f"0x{r[6]:02x}"),
+            "max_hr": r[7],
+            "duration_s": u16le(r, 8),
+            "steps": u32le(r, 10),
+            "calories": round(struct.unpack("<f", r[14:18])[0], 3),
+            "tail": r[18:22].hex(),
+        })
+        off += 22
+    return out
 
 
 def decode_step_goal(data: bytes) -> dict | None:
@@ -343,6 +370,10 @@ def decode(data: bytes) -> dict:
         wk = decode_workout_data(data)
         if wk:
             out["workout"] = wk
+    elif op == 0x5C and data[1] != 0xFF:
+        rec = decode_sport_records(data)
+        if rec:
+            out["sport_records"] = rec
     elif op == 0x4B:
         goal = decode_step_goal(data)
         if goal:
