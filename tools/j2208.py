@@ -66,7 +66,78 @@ OPCODE_NAMES = {
     OP_OPEN_RR_INTERVAL: "rr_interval",
     OP_ECG_DATA: "ecg_raw",
     OP_PPG_DATA: "ppg_raw",
+    0x12: "factory_reset",
+    0x23: "set_alarm",
+    0x25: "set_sedentary",
+    0x26: "sedentary",
+    0x4B: "step_goal",
+    0x57: "alarms",
 }
+
+# Opcodes `send` refuses unless --allow-destructive is given.
+DESTRUCTIVE_OPCODES = {
+    0x12: "factory reset: wipes steps, sleep, HR, HRV, temperature, SpO2 and daily-total history",
+}
+
+DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]  # bit 0 = Sunday
+ALARM_TYPES = {1: "default", 2: "take medicine", 3: "drink water"}
+
+
+def days_label(mask: int) -> str:
+    """Day-of-week bitmask used by alarms and the sedentary alert (bit 0 = Sunday)."""
+    mask &= 0x7F
+    if mask == 0x7F:
+        return "every day"
+    if mask == 0x3E:
+        return "Mon-Fri"
+    return " ".join(n for i, n in enumerate(DAY_NAMES) if mask & (1 << i)) or "never"
+
+
+def decode_sedentary(data: bytes) -> dict | None:
+    """0x26 read / 0x25 write: [start HH MM BCD][end HH MM BCD][days][cycle min][min steps][enable]."""
+    if len(data) < 9 or data[0] not in (0x25, 0x26) or data[1] == 0xFF:
+        return None
+    return {
+        "window": f"{unbcd(data[1]):02d}:{unbcd(data[2]):02d}-{unbcd(data[3]):02d}:{unbcd(data[4]):02d}",
+        "days": days_label(data[5]),
+        "cycle_min": data[6],
+        "min_steps": data[7],
+        "enabled": bool(data[8]),
+    }
+
+
+def decode_alarms(data: bytes) -> list[dict] | None:
+    """0x57 read: one 41-byte page per alarm; a bare `57 ff` means no alarm is stored."""
+    if len(data) < 2 or data[0] != 0x57:
+        return None
+    if data[1] == 0xFF:
+        return []
+    out = []
+    for i in range(0, len(data) - 9, 41):
+        page = data[i:i + 41]
+        if len(page) < 10 or page[0] != 0x57:
+            break
+        out.append({
+            "slot": page[4],
+            "enabled": bool(page[5]),
+            "type": ALARM_TYPES.get(page[6], f"type {page[6]}"),
+            "time": f"{unbcd(page[7]):02d}:{unbcd(page[8]):02d}",
+            "days": days_label(page[9]),
+        })
+    return out
+
+
+def decode_step_goal(data: bytes) -> dict | None:
+    """0x4B read: [steps u32][exercise u16][distance u16][calories u16][sleep u16]."""
+    if len(data) < 13 or data[0] != 0x4B or data[1] == 0xFF:
+        return None
+    return {
+        "steps": u32le(data, 1),
+        "exercise": u16le(data, 5),
+        "distance": u16le(data, 7),
+        "calories": u16le(data, 9),
+        "sleep": u16le(data, 11),
+    }
 
 
 # History download: opcode, record stride, and how to read fields from +9.
@@ -196,8 +267,19 @@ def decode(data: bytes) -> dict:
         out["temp_c"] = round(u16le(data, 8) * 0.1, 1)
     elif op == OP_GET_VERSION and len(data) >= 3:
         out["version_bytes"] = list(data[1:11])
+    elif op in (0x25, 0x26):
+        sed = decode_sedentary(data)
+        if sed:
+            out["sedentary"] = sed
+    elif op == 0x57:
+        out["alarms"] = decode_alarms(data)
+    elif op == 0x4B:
+        goal = decode_step_goal(data)
+        if goal:
+            out["goals"] = goal
     if len(data) >= 2 and data[1] == 0xFF:
-        out["rejected"] = True
+        # `57 ff` is the band's "no alarms stored", not a refusal.
+        out["empty" if op == 0x57 else "rejected"] = True
     return out
 
 
@@ -772,12 +854,18 @@ async def cmd_send(args) -> int:
         vals = [int(v, 0) for v in tail.split(",") if v.strip()] if tail else []
         return spec, frame(op, *vals)
 
+    cmds = [parse(spec) for spec in args.cmd]
+    for label, pkt in cmds:
+        why = DESTRUCTIVE_OPCODES.get(pkt[0])
+        if why and not args.allow_destructive:
+            print(f"refusing {label!r}: opcode 0x{pkt[0]:02x} is {why}.\n"
+                  "Re-run with --allow-destructive if you really mean it.")
+            return 2
     async with BleakClient(args.address, timeout=args.timeout) as client:
         print(f"connected: {client.address}")
         s = Session(client, Path(args.out) if args.out else None)
         await s.setup()
-        for spec in args.cmd:
-            label, pkt = parse(spec)
+        for label, pkt in cmds:
             await s.send(label, pkt, wait=args.gap)
         print(f"\nlistening a further {args.seconds}s ...")
         await asyncio.sleep(args.seconds)
@@ -862,6 +950,8 @@ def main() -> int:
     sd = sub.add_parser("send", help="send arbitrary commands, e.g. --cmd 0x99:1,0,64,0")
     sd.add_argument("address", type=str)
     sd.add_argument("--cmd", action="append", default=[], required=True)
+    sd.add_argument("--allow-destructive", action="store_true",
+                    help="permit opcodes known to wipe data, e.g. 0x12 factory reset")
     sd.add_argument("--seconds", type=float, default=15.0)
     sd.add_argument("--gap", type=float, default=1.0)
     sd.add_argument("--out", default=None)

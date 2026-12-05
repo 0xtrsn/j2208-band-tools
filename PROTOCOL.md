@@ -121,7 +121,7 @@ the V2 unit actually did.
 | `0x02` | SetPersonalInfo | works — `[sex][age][height cm][weight kg][step length cm]`, see below |
 | `0x09` | real-time steps | works — `09 01` starts a stream, `09 00` stops it, see below |
 | `0x0B` | SetStepGoal | per SDK, see below (not exercised on hardware) |
-| `0x23` | SetAlarm | **works** — 41-byte long frame, see [Reminders](#reminders--alarms-and-sedentary-alert) |
+| `0x23` | SetAlarm | **works** — writes the whole alarm table (up to 197 bytes), see [Reminders](#reminders--alarms-and-sedentary-alert) |
 | `0x25` | SetSedentary | **works** — see [Reminders](#reminders--alarms-and-sedentary-alert) |
 | `0x26` | GetSedentary | **works** — same layout as `0x25` |
 | `0x57` | alarm table | **works** — `57 00` reads, `57 99` deletes |
@@ -528,28 +528,97 @@ the opcode (verified byte for byte against what was written). Ack: `25 00 …`.
 
 ### `0x23` write / `0x57` read / `0x57 99` delete — alarms
 
-The write is a **41-byte long frame**, not 16 bytes. It needs an MTU above 41
-(the vendor app negotiates 153):
+The band holds an **ordered table of at most five alarms** and the vendor app
+(JCVitalPro 2.0.7.6) offers **three types**. There is no per-alarm command:
+every create, edit and delete is a **rewrite of the whole table**.
+
+Write — one 39-byte block per alarm, in index order, then a 2-byte end marker:
 
 ```
-23 [01][00] [enable] [type] [hour][min] [days]  00 × 31  23 ff
-    └ slot? ┘  0/1            BCD   BCD   mask
+23 [N] [idx] [enable] [type] [hour] [min] [days]  00 × 31      ← block, repeated N times
+23 ff                                                          ← end marker
 ```
 
-- `type`: `01` = default (app's unnamed default), `02` = Take medicine,
-  `03` = Drink water. The app offers more types; they were not enumerated.
-- The trailer `23 ff` is a **constant end marker, not a checksum** (the byte sum
-  differs per frame; the trailer never does).
-- The first two bytes were `01 00` in every capture. Probably an alarm id/slot,
-  but only one alarm was ever stored, so this is **unproven**.
-- "Turn off" is the same write with `enable = 00`. Default repeat is Mon–Fri.
-- Ack: `23 00 23 ee`.
-- Read: `57 00` → `57 00 00 [same 7-byte record] 00 … 57 ff`. With **no alarm
-  stored** the band answers just `57 ff`: that is "empty", not a rejection.
-- Delete: `57 99 00 … f0`; the band echoes it. The frame has no index, so it is
-  not known whether it deletes one alarm or the whole table.
-- The vendor app sends `72 00` right after every `57 00` read; it is never
-  answered and is undecoded.
+- `N` = total alarms in the table (1–5), repeated in every block; `idx` = this
+  alarm's 0-based position. Frame length is `39·N + 2` (41, 80, 119, 158, 197).
+- `enable` 0/1. `hour`, `min` are **BCD**. `days` is the bit0 = Sunday mask.
+- `type`: `01` = default (the app's unnamed first choice), `02` = Take
+  medicine, `03` = Drink water. Those are the only three the app offers.
+- The trailer `23 ff` is a constant end marker, not a checksum.
+- The frame is longer than the usual 16 bytes, up to 197. The vendor app
+  negotiates MTU 153 and sends it as one long write.
+- Ack: `23 [idx]` for each block **in the order the blocks were sent**, then
+  `23 ee`. E.g. five blocks → `23 00 23 01 23 02 23 03 23 04 23 ee`. `23 ff` is
+  a rejection.
+- **Create:** the app sends the new alarm's block *first* (`idx` = N−1), then
+  the existing ones in index order. **Edit** and **delete** send the full table
+  in index order with the change applied; after a delete the indexes close up
+  (alarm at idx 2 becomes idx 1). The band acked both orderings.
+- "Turn off" is the same table rewrite with that alarm's `enable = 00`.
+- Removing the **last** alarm cannot be written (`N = 0` has no block), so the
+  app sends `57 99` instead: `57 99 00 … f0`, which the band echoes. In every
+  capture it was used only for that case, so it is treated as "delete the whole
+  table". Whether it also accepts an index is untested.
+
+Read — `57 00` returns **one 41-byte page per alarm**, then `57 ff`, which may
+arrive merged into the last packet or as its own:
+
+```
+57 [idx] 00  [N] [idx] [enable] [type] [hour] [min] [days]  00 × 31
+```
+
+With **no alarm stored** the band answers just `57 ff`: "empty", not a rejection.
+Read-back matched what was written in every step of a capture that created six
+alarms, edited two and deleted five.
+
+The vendor app sends `72 00` right after every `57 00` read; it is never
+answered and is undecoded.
+
+## Factory reset, unlink and workout mode
+
+From vendor-app captures (JCVitalPro 2.0.7.6, fw 0.6.6.8).
+
+### `0x12` — factory reset (confirmed)
+
+`12 00 … 00 12`, no arguments; the band echoes it. **Destructive. Do not send it to a band
+you care about.** Captured twice: once on the charger (the band did nothing: no reboot, history
+unchanged across the next six syncs) and once **off the charger**, where the band powered down.
+After that reset every history read came back empty: `0x52` steps, `0x53` sleep, `0x55` HR,
+`0x56` HRV, `0x65` skin temperature and `0x66` SpO₂ answered `xx ff`, and `0x51` daily totals
+returned a record of zeros. **Not wiped:** `0x63` PPI history (byte-identical before and after),
+the MAC and the firmware version. Whether alarms, the sedentary alert, goals, personal info and
+the automatic-monitoring intervals revert to defaults was **not** read back in that capture.
+
+The vendor app does not re-send personal info (`0x02`) after a reset, only the usual connect
+traffic (`0x01` set-time and so on), so those values may need re-entering.
+
+### Unlink / unpair
+
+Tapped repeatedly, on and off the charger: **no BLE traffic at all**, no new opcode. Unlink is
+app-side only; there is no band command to replay.
+
+### Charging
+
+While on the charger the band answers `19 05` and `09 01` with `a9 00 … a9` instead of their
+usual replies, and no realtime stream starts. The `0x13` battery reply carries a flag in byte 5:
+`00` on every capture taken off the charger, `01` whenever the band was charging
+(`13 64 00 41 63 01`). Treat it as a charging flag (inferred from three captures).
+
+### `0x19` / `0x17` / `0x18` / `0x16` — workout mode (inferred)
+
+The vendor app's "activity" section. The phone supplies location; **nothing in this BLE traffic
+carries a position** (the band has no GPS: `0x5A` never answers).
+
+- `19 01` starts a session. The band replies `19 01 [yy mm dd HH MM SS BCD]`, the session's start
+  time, plus `16 06 01` and `16 08 00` events.
+- `19 02` and `19 04` were sent later in each session (the app's pause/stop taps; which is which
+  was not labelled). Each is answered `19 01 …`; `19 04` is followed by `16 06 00`.
+- `19 05` is the on-connect query already described; reply `19 00 … 19`.
+- While a session runs the app polls `17 00 … 17` about once a second and the band answers `18`
+  frames. Byte 10 counts up with elapsed seconds (14 at +14 s, 27 at +27 s); the session ends with
+  `18 ff … 17`. The other fields stayed zero in a stationary test, so step, heart-rate and distance
+  fields (if any) are undecoded.
+- `16 08` / `16 06` are band-originated event notifications; meaning undecoded.
 
 ## Not yet done
 
@@ -557,7 +626,9 @@ The write is a **41-byte long frame**, not 16 bytes. It needs an MTU above 41
   personal-info frames were decoded from captured vendor-app traffic. The goal
   write (`0x0B`) is untested. Alarm (`0x23`) and sedentary (`0x25`) frames are
   decoded from vendor-app captures but have not been *sent by our own code* to
-  a band; see the open questions under Reminders.
+  a band. Still open: what `0x72` does, whether `57 99` takes an index, whether
+  the band cares about block order on a create, and whether the sedentary alert
+  fires as described.
 - Meaning of: `0x03`, `0x19`, `0xBA`, the `0x63` header bytes, the stray first
   byte in some sleep blocks, the totals `goal` field, and the scale of the
   `stress` and blood-pressure fields in `0x56`.
