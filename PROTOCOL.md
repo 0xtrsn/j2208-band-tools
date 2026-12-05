@@ -622,14 +622,17 @@ carries a position** (the band has no GPS: `0x5A` never answers).
   |---|---|
   | 1 | heart rate, bpm (0 for the first ~18 s while the sensor locks, then 66-90 in the test) |
   | 2-5 | step count, u32 LE (0 → 19 over a short walk) |
-  | 6-9 | float32 LE, grows with steps (0.398 → 0.637 as steps went 14 → 19): calories, kcal (unconfirmed) |
+  | 6-9 | float32 LE, climbs over time (1.0, 2.0, 3.0 about every 9 s while walking): calories, kcal (unconfirmed) |
   | 10-13 | elapsed seconds, u32 LE |
   | 14-17 | float32 LE, 0.00708 once steps reached 14, then unchanged: distance, km (unconfirmed) |
 
   A longer, steadier walk is needed to pin the two floats' units. The band keeps no GPS: nothing
   in these frames is a position.
-- The start frame the app sent was `19 01` with all other bytes zero. Whether byte 2 selects the
-  sport (the app offered several) is untested; `workout --sport N` exists to try it.
+- **Sport type** is byte 2 of the `19 01` start frame, and the app repeats it on pause and stop
+  (`19 02 09`, `19 04 09`). Seen: `00` run, `01` cycling, `09` walking. Indoor and outdoor/GPS
+  running both send `00`: the GPS part is phone-side and the band never learns about it. The band
+  accepts any of them (every reply is `19 01`); other types are untried. `19 03` resumes after a
+  pause. After a session `19 05` answers `19 00 <last sport type>` (`19 00 01` after cycling).
 - `16 08` / `16 06` are band-originated event notifications; meaning undecoded.
 
 ## Not yet done

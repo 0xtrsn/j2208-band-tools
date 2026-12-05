@@ -138,7 +138,7 @@ def decode_workout_data(data: bytes) -> dict | None:
     return {
         "hr": data[1],                      # 0 until the optical sensor locks (~18 s)
         "steps": int.from_bytes(data[2:6], "little"),
-        "float_a": round(struct.unpack("<f", data[6:10])[0], 4),    # grows with steps; kcal?
+        "float_a": round(struct.unpack("<f", data[6:10])[0], 4),    # climbs 1.0, 2.0, 3.0 ...; kcal?
         "elapsed_s": int.from_bytes(data[10:14], "little"),
         "float_b": round(struct.unpack("<f", data[14:18])[0], 5),   # distance (km)?
     }
@@ -904,9 +904,9 @@ async def cmd_send(args) -> int:
 async def cmd_workout(args) -> int:
     """Start a workout on the band, poll it, then stop it - no vendor app.
 
-    Frames (inferred from a vendor-app capture): 19 01 start, 17 poll (~1/s, the
-    band answers with a 20-byte 18 frame), 19 02 pause, 19 04 stop, 19 05 state
-    (reply 19 00 idle / 19 01 + BCD start time). Ctrl-C stops the workout cleanly.
+    Frames (inferred from a vendor-app capture): 19 01 <sport> start, 17 poll (~1/s,
+    the band answers with a 20-byte 18 frame), 19 02 pause, 19 03 resume, 19 04 stop, 19 05 state
+    (reply 19 00 <last sport> idle / 19 01 + BCD start time). Ctrl-C stops the workout cleanly.
     """
     out = Path(args.out) if args.out else Path("captures") / time.strftime("workout_%Y%m%d_%H%M%S.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -932,15 +932,15 @@ async def cmd_workout(args) -> int:
         try:
             await s.send("state", frame(0x19, 5), wait=1.0)
             print(f"starting workout; polling for {args.seconds:.0f}s (Ctrl-C ends it early)")
-            await s.send("start", frame(0x19, 1, args.sport) if args.sport else frame(0x19, 1), wait=0.5)
+            await s.send("start", frame(0x19, 1, args.sport), wait=0.5)
             end = time.monotonic() + args.seconds
             while time.monotonic() < end:
                 await s.send("poll", frame(0x17), wait=1.0)
         finally:
             print("stopping workout")
             try:
-                await asyncio.shield(s.send("pause", frame(0x19, 2), wait=1.0))
-                await asyncio.shield(s.send("stop", frame(0x19, 4), wait=2.0))
+                await asyncio.shield(s.send("pause", frame(0x19, 2, args.sport), wait=1.0))
+                await asyncio.shield(s.send("stop", frame(0x19, 4, args.sport), wait=2.0))
                 await asyncio.shield(s.send("state", frame(0x19, 5), wait=1.5))
                 await client.stop_notify(CHAR_NOTIFY)
             except Exception as exc:  # band may already be gone
@@ -1033,7 +1033,7 @@ def main() -> int:
     wk.add_argument("--seconds", type=float, default=600.0)
     wk.add_argument("--out", default=None)
     wk.add_argument("--sport", type=int, default=0,
-                    help="experimental: put this value in byte 2 of the start frame (0 = what the app sent)")
+                    help="sport type, byte 2 of the 0x19 frames: 0 run (indoor or GPS), 1 cycling, 9 walking; others untested")
     wk.add_argument("--timeout", type=float, default=40.0)
     wk.set_defaults(func=cmd_workout)
 
