@@ -126,14 +126,20 @@ the V2 unit actually did.
 | `0x26` | GetSedentary | **works** — same layout as `0x25` |
 | `0x57` | alarm table | **works** — `57 00` reads, `57 99` deletes |
 | `0x03` | SetDeviceInfo | sent by the vendor app on connect; payload not decoded |
-| `0x19` | enter activity mode | sent by the vendor app on connect (`19 05`); semantics not decoded |
+| `0x12` | reset / power off | `12 00` **factory reset, destructive**: wipes steps, sleep, HR, HRV, temperature, SpO2 and totals history. `12 01` powers the band off (history kept). See [below](#factory-reset-unlink-and-workout-mode) |
+| `0x87` | SetBpCalibration | **works** (JC Wear app) — `87 [dia-10][dia+10][sys-10][sys+10]`, see [below](#blood-pressure-calibration-0x87--0x88) |
+| `0x88` | GetBpCalibration | **works** — same four bytes; `3c 50 6e 82` (120/70) before any calibration |
+| `0x16` | workout event (notify) | `16 06 01` started, `16 06 00` ended; `16 08 xx` unknown |
+| `0x17` | workout poll | **works** — answered by `0x18` about once a second |
+| `0x18` | workout data (notify) | **works** — 20 bytes: HR, steps, elapsed seconds, two floats; `18 ff` ends a session |
+| `0x19` | workout control | **works** — `19 01/02/03/04 [sport]` start/pause/resume/stop, `19 05` state; sport table below |
 | `0x04` | GetDeviceInfo | works — units, night mode, base HR at `[9]`, brightness |
 | `0x13` | GetDeviceBatteryLevel | works — `byte[1]` = percent |
 | `0x3E` | GetDeviceName | works — ASCII from `[1]`, the 4 hex digits ending the MAC |
 | `0x4B` | GetStepGoal | works — `[steps u32][exercise u16][distance u16][calories u16][sleep u16]`, see below |
 | `0x63` | PPI history | works on J2208A/JCVitalPro — pulse intervals in ms, see below |
 | `0x5A` | GPS history | no response at all |
-| `0x5C` | sport sessions | `5c ff` — empty, no sessions recorded |
+| `0x5C` | sport sessions | **works** — `5c ff` empty until a workout has run, then 22-byte records, see [workout mode](#factory-reset-unlink-and-workout-mode) |
 | `0x22` | GetDeviceMacAddress | works — `byte[1..6]` = MAC |
 | `0x27` | GetDeviceVersion | works — see below |
 | `0x2A` | SetAutomatic | works — sets the band's own logging interval |
@@ -268,6 +274,33 @@ Notes from a full night:
   `0x1e`, `0x1f`). Meaning unknown; it appears to be counted in `[9]`. Treat it
   as a non-stage byte.
 - Stride-34 sleep records (other firmware) use **5-minute** units, not 1-minute.
+
+#### Sleep: what a second night showed (Dec 3-4, blocks + `0x55` HR + `0x56` HRV)
+
+Heart rate and HRV for a night are **not** in a separate sleep record: they come from the normal
+`0x55` and `0x56` histories, and line up with the `0x53` stages by timestamp. Over 02:04-06:25:
+
+| Stage | HR records | mean HR | min HR | mean HRV |
+| --- | --- | --- | --- | --- |
+| deep | 20 | 52.4 | 50 | 36.7 ms |
+| light | 35 | 54.6 | 48 | 40.3 ms |
+| REM | 6 | 53.2 | 50 | 34.3 ms |
+| awake | 1 | 72 | 72 | - |
+
+- **The gap between blocks is awake.** Blocks ended 05:12/05:13 and the next began 05:20. HR in
+  that hole read 72, 72 and 97 bpm (asleep: 48-58), and the user got up at 06:25, where HR read 97
+  then 108. This supports counting the ~7-8 minute gap as awake, not just "it matched the app".
+- **The stray byte (`0x1e`) appears at the start of a block that begins a sleep episode**: the
+  first block of the night, and the block right after the wake gap. The block that continues
+  directly from the previous one (04:03, no gap) has none. Earlier nights fit the same pattern
+  except one block. Its meaning (`0x1e`, `0x09`, `0x1f` seen) is still unknown. Falling-asleep
+  latency in minutes is a guess, not evidence.
+- **`count` and the data disagree by 1-2 bytes.** Blocks of 65 and 69 declared stages held 66 and
+  70 non-zero stage bytes. We keep `count`, so the last stage of a block can be dropped (about a
+  minute). Unresolved: it needs a night checked minute by minute against the vendor app.
+- **Header byte 8** read 1, 4 and 2 on the three blocks. No relation to stage, count or HR found.
+- REM HR was not higher than light or deep sleep here, and only 6 records fall in REM, so HR
+  alone can't be used to confirm REM.
 
 ### `0x28` — measurement
 
@@ -611,33 +644,180 @@ carries a position** (the band has no GPS: `0x5A` never answers).
 
 - `19 01` starts a session. The band replies `19 01 [yy mm dd HH MM SS BCD]`, the session's start
   time, plus `16 06 01` and `16 08 00` events.
-- `19 02` and `19 04` were sent later in each session (the app's pause/stop taps; which is which
-  was not labelled). Each is answered `19 01 …`; `19 04` is followed by `16 06 00`.
-- `19 05` is the on-connect query already described; reply `19 00 … 19`.
-- While a session runs the app polls `17 00 … 17` about once a second and the band answers `18`
-  frames. Byte 10 counts up with elapsed seconds (14 at +14 s, 27 at +27 s); the session ends with
-  `18 ff … 17`. The other fields stayed zero in a stationary test, so step, heart-rate and distance
-  fields (if any) are undecoded.
+- `19 02` pauses and `19 04` stops (the app's pause then long-press-stop taps). Both are answered
+  `19 01`; `19 04` is also followed by `18 ff … 17` and `16 06 00`. After that `19 05` answers
+  `19 00` (idle). Resume is probably `19 03` (untested). The same start/poll/pause/stop sequence
+  sent from `j2208.py workout` with no vendor app worked on the band.
+- While a session runs, `17 00 … 17` about once a second is answered by a 20-byte `18` frame
+  (last byte is the sum checksum):
+
+  | bytes | meaning |
+  |---|---|
+  | 1 | heart rate, bpm (0 for the first ~18 s while the sensor locks, then 66-90 in the test) |
+  | 2-5 | step count, u32 LE (0 → 19 over a short walk) |
+  | 6-9 | float32 LE: calories, kcal (cross-checked, see below) |
+  | 10-13 | elapsed seconds, u32 LE |
+  | 14-17 | float32 LE, 0.00708 once steps reached 14, then unchanged: distance, km (unconfirmed) |
+
+  **Units cross-checked.** After a 264 s walk the `0x09` daily-total frame (already verified against
+  the vendor app) read 250 steps, 5.78 kcal and 0.11 km for the day, and the workout's last `0x18`
+  frame read 163 steps, 3.547 kcal and 0.0736 km. Per step that is 0.0231 vs 0.0218 kcal and 0.44 vs
+  0.45 m, so the floats are kcal and km. The distance is steps times the stride, not a measurement.
+
+  **Stored session (`0x5C`).** When a workout stops the band keeps a record, and `5c 00 00 00` reads it
+  back (it was `5c ff`, empty, before any workout). One 22-byte record per session, then `5c ff`:
+
+  | bytes | meaning |
+  |---|---|
+  | 0-5 | start `yy mm dd HH MM SS`, BCD (read back `26 12 05 01 02 11` = the moment `19 01` was sent) |
+  | 6 | sport (one sample, run = 0) |
+  | 7 | max heart rate (read 86 = the highest HR in the poll stream) |
+  | 8-9 | duration in seconds, u16 (264 = the last `0x18` elapsed counter) |
+  | 10-13 | steps u32 (163) |
+  | 14-17 | calories float32 (3.547, identical to the last `0x18` frame) |
+  | 18-21 | zero in the one record seen (the live distance was not stored) |
+
+  The `19 05` reply when idle carries the last sport (`19 00 03` right after a football test).
+ The band keeps no GPS: nothing
+  in these frames is a position.
+- **Sport type** is byte 2 of the `19 01` start frame, and the app repeats it on pause and stop
+  (`19 02 09`, `19 04 09`). Seen: `00` run, `01` cycling, `09` walking. Indoor and outdoor/GPS
+  running both send `00`: the GPS part is phone-side and the band never learns about it. The band
+  accepts any of them (every reply is `19 01`); other types are untried. `19 03` resumes after a
+  pause. After a session `19 05` answers `19 00 <last sport type>` (`19 00 01` after cycling).
+- **Sport codes** (byte 2), taken by starting every sport in the vendor app's list in turn (43 starts,
+  43 `16 06 01` replies, all answered the same way). The code order follows the app's list order:
+
+  | code | sport |
+  |---|---|
+| `00` | Running |
+| `01` | Cycling |
+| `02` | Badminton |
+| `03` | Football |
+| `04` | Tennis |
+| `07` | Dancing |
+| `08` | Basketball |
+| `09` | Walking |
+| `0a` | Weightlifting |
+| `0b` | Cricket |
+| `0c` | Hiking |
+| `0d` | Workout |
+| `0e` | Table Tennis |
+| `0f` | Jump Rope |
+| `10` | Sit-ups |
+| `11` | Volleyball |
+| `18` | Handball |
+| `19` | Baseball |
+| `1a` | Field Hockey |
+| `1b` | Fencing |
+| `1d` | Boxing |
+| `1e` | Mixed Martial Arts |
+| `1f` | Wrestling |
+| `20` | Javelin Throw |
+| `22` | Pole Vault |
+| `23` | High Jump |
+| `24` | Rowing |
+| `25` | Sailing |
+| `26` | Rowing (kayak/canoe icon) |
+| `27` | Balance Beam |
+| `28` | Artistic Gymnastics |
+| `29` | Long Jump |
+| `2a` | Shot Put |
+| `2b` | Hammer Throw |
+| `2c` | Trampoline |
+| `2d` | Rings |
+| `2e` | Pommel Horse |
+| `2f` | Horizontal Bar |
+| `30` | Triathlon |
+| `31` | Bowling |
+| `32` | Skiing |
+| `33` | Ice Skating |
+| `34` | Treadmill |
+| `35` | Spinning |
+
+  Codes not seen: `12`-`17`, `1c`, `21` and everything above `35` (`05` Yoga and `06` Relaxation come from JC Wear) (probably the app's
+  main-screen sports and ones it doesn't list). The list had one spot the screenshots didn't show,
+  between Jump Rope and Sit-ups; `0f` was started twice, so either Jump Rope was repeated or that
+  hidden entry shares the code. Indoor and GPS running are both `00`; `00` and `01` come from the
+  earlier capture.
+- The app sends `19 03` about 6 s after every start (and again after a pause), so `19 03` is
+  best read as "resume / go" rather than only "resume after pause".
 - `16 08` / `16 06` are band-originated event notifications; meaning undecoded.
+
+## JC Wear app findings
+
+A second vendor app, **JC Wear**, drives the same band over the same service with Write Commands (no
+response) instead of Write Requests. It reuses every frame above and adds:
+
+### Blood-pressure calibration (`0x87` / `0x88`)
+
+`87 [dia-10][dia+10][sys-10][sys+10]` stores a reference reading as two ranges; the band acks
+`87 00 … 87`. `88 00` reads it back. Setting 119/69 wrote `87 3b 4f 6d 81`; the band's value before
+that was `88 3c 50 6e 82`, which is the same layout with 120/70. One write seen, so the ranges are
+"reading plus or minus 10" as the only fit. What the band does with it is unknown.
+
+### Smart alarm
+
+An ordinary `0x23` alarm block with **type `04`** and the byte after the day mask set to `1e` (30):
+`23 01 00 01 04 00 45 7f 1e … 23 ff` for 00:45 every day. The band acked it (`23 00 23 ee`) and `57 00`
+returned it, including the `1e`. Disabling it is the same block with the enable byte `00`. The JCVitalPro
+app only offers types 1-3. The 30 is presumably a wake window in minutes; not tested.
+
+### Power off (`12 01`)
+
+`12 01 00 … 13` powers the band off; it echoes the frame and drops the link. The day's step total
+read back after the next connect (35), so history survives, unlike `12 00`. A button press brings it back.
+
+### Exercise modes
+
+`19 01 05` is **Yoga** and `19 01 06 00 0a` is **Relaxation** (the extra bytes read as minutes, 10); the
+band answers them like any other session (`16 06 01`, `19 01 <start time>`, `18` polls, `18 ff`
+and `16 06 00` at the end). Soccer was `19 01 03`, the same code as "Football" in the JCVitalPro list.
+JC Wear polls with `17 00 00 00 00 00 00 02` (byte 7 = 2) where JCVitalPro sends all zeros; the replies
+were the same, so that byte is unexplained. Its stop frame sent sport `00` after a type-6 start, and
+the band stopped the session anyway, so the band ignores the sport byte on stop.
+
+### Time sync carries a time zone
+
+JC Wear sends `01 yy mm dd HH MM SS 00 2c 01`; the extra `00 2c 01` read as 300, which is the
+user's UTC-5 offset in minutes (sign byte `00`). JCVitalPro sends zeros there. The apps also each write
+their own `0x02` personal-info frame on every connect, so the last app to connect owns the profile the band
+uses for calories and distance.
 
 ## Not yet done
 
-- Write commands exercised so far: `0x2A` (SetAutomatic). Set-time and
-  personal-info frames were decoded from captured vendor-app traffic. The goal
-  write (`0x0B`) is untested. Alarm (`0x23`) and sedentary (`0x25`) frames are
-  decoded from vendor-app captures but have not been *sent by our own code* to
-  a band. Still open: what `0x72` does, whether `57 99` takes an index, whether
-  the band cares about block order on a create, and whether the sedentary alert
-  fires as described.
-- Meaning of: `0x03`, `0x19`, `0xBA`, the `0x63` header bytes, the stray first
-  byte in some sleep blocks, the totals `goal` field, and the scale of the
-  `stress` and blood-pressure fields in `0x56`.
-- `0x99` mode-byte variants — `OpenECGPPG(i, i2)` takes a second argument
-  that may be a sample rate; only `i2 = 0` was tried.
-- How far back history goes before it rolls over (~4–5 days observed, not
-  bounded precisely).
+What we own: framing and checksum, every history type, live measurements, the auto-monitoring
+intervals, sedentary and alarm tables, step goals, the factory reset, and workout mode end to end
+(start, poll, pause, resume, stop, 44 sport codes, HR/steps/time). Written and read back by our own
+code on the band: `0x2A` intervals, the `0x26`/`0x57`/`0x4B` reads, and the whole workout session.
 
-Closed off by testing: raw PPG (`0x3A`) and ECG waveform are not implemented
-on this firmware; `0x5C` sport and `0x5A` GPS return nothing; `0x190e` is
-unused vendor leftover; `0x27` is version + build date; sleep stage codes are
-deep/light/REM/awake = 1/2/3/5.
+Open, in rough order of usefulness:
+
+- **Workout details.** The `0x5C` stored-session record is decoded from a single session: the sport
+  byte and the four trailing zero bytes need more records (try a cycling or walking session, and
+  read `0x5C` after each). Several sessions in one read, and whether the stored list ever fills,
+  are unseen. `16 08 00/01` is unexplained.
+- **Sport codes never seen:** `12`-`17`, `1c`, `21` and anything above `35`; plus whether
+  `0f` appears twice in the app's list or Jump Rope was started twice.
+- **Settings.** The only ones with any evidence are those `0x04` GetDeviceInfo reports (units,
+  night mode, brightness, from the earlier SDK-derived notes). Whether this band has wrist-raise,
+  do-not-disturb, call/message alerts, find-band or a camera shutter is **unknown**: nothing in any
+  capture shows them, and neither vendor app was seen offering them. Only a toggle that actually
+  exists in an app is worth capturing (one toggle, one capture).
+- **Reminders not yet *written* by our own code:** the `0x23` alarm table and `0x25` sedentary frames
+  are decoded from vendor-app captures only. Also open: whether `57 99` takes an index, whether block
+  order matters on a create, and what the band sends when the sedentary alert fires.
+- **`0x72`:** the vendor app sends `72 00`; the band never answered it in any capture.
+- **Unknown meanings:** `0x03`, `0xBA`, the `0x63` header bytes, the stray first byte in some sleep
+  blocks, the totals `goal` field, the scale of the `stress` and blood-pressure fields in `0x56`, and
+  the byte-5 charging flag in the battery frame (seen in three captures, not tested on purpose).
+- Write commands still untested on hardware: the goal write (`0x0B`).
+- JC Wear leftovers: the `17` poll's byte 7, the smart alarm's wake window (30), what the band does with the blood-pressure ranges, and the other JC Wear exercise modes.
+- `0x99` mode-byte variants: `OpenECGPPG(i, i2)` takes a second argument that may be a sample rate;
+  only `i2 = 0` was tried.
+- How far back history goes before it rolls over (~4-5 days observed, not bounded precisely).
+
+Closed off by testing: raw PPG (`0x3A`) and ECG waveform are not implemented on this firmware;
+`0x5A` GPS returns nothing (the phone supplies location for GPS sports); `0x5C` is the sport history and now returns stored workouts; the unpair button sends no
+BLE traffic at all; `0x190e` is unused vendor leftover; `0x27` is version + build date; sleep stage
+codes are deep/light/REM/awake = 1/2/3/5.

@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import csv
 import json
+import struct
 import sys
 import time
 from datetime import datetime, timezone
@@ -75,15 +76,69 @@ OPCODE_NAMES = {
     0x26: "sedentary",
     0x4B: "step_goal",
     0x57: "alarms",
+    0x87: "set_bp_calibration",
+    0x88: "bp_calibration",
+    0x5C: "sport_history",
 }
+
+# Sport types for the 0x19 workout frames (byte 2), from the vendor app's list in capture order.
+SPORTS = {
+    0x00: "Running",
+    0x01: "Cycling",
+    0x02: "Badminton",
+    0x03: "Football",
+    0x04: "Tennis",
+    0x05: "Yoga",
+    0x06: "Relaxation",
+    0x07: "Dancing",
+    0x08: "Basketball",
+    0x09: "Walking",
+    0x0a: "Weightlifting",
+    0x0b: "Cricket",
+    0x0c: "Hiking",
+    0x0d: "Workout",
+    0x0e: "Table Tennis",
+    0x0f: "Jump Rope",
+    0x10: "Sit-ups",
+    0x11: "Volleyball",
+    0x18: "Handball",
+    0x19: "Baseball",
+    0x1a: "Field Hockey",
+    0x1b: "Fencing",
+    0x1d: "Boxing",
+    0x1e: "Mixed Martial Arts",
+    0x1f: "Wrestling",
+    0x20: "Javelin Throw",
+    0x22: "Pole Vault",
+    0x23: "High Jump",
+    0x24: "Rowing",
+    0x25: "Sailing",
+    0x26: "Rowing (kayak/canoe icon)",
+    0x27: "Balance Beam",
+    0x28: "Artistic Gymnastics",
+    0x29: "Long Jump",
+    0x2a: "Shot Put",
+    0x2b: "Hammer Throw",
+    0x2c: "Trampoline",
+    0x2d: "Rings",
+    0x2e: "Pommel Horse",
+    0x2f: "Horizontal Bar",
+    0x30: "Triathlon",
+    0x31: "Bowling",
+    0x32: "Skiing",
+    0x33: "Ice Skating",
+    0x34: "Treadmill",
+    0x35: "Spinning",
+}
+
 
 # Opcodes `send` refuses unless --allow-destructive is given.
 DESTRUCTIVE_OPCODES = {
-    0x12: "factory reset: wipes steps, sleep, HR, HRV, temperature, SpO2 and daily-total history",
+    0x12: "12 00 factory reset (wipes steps, sleep, HR, HRV, temperature, SpO2 and totals history); 12 01 powers the band off",
 }
 
 DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]  # bit 0 = Sunday
-ALARM_TYPES = {1: "default", 2: "take medicine", 3: "drink water"}
+ALARM_TYPES = {1: "default", 2: "take medicine", 3: "drink water", 4: "smart alarm (JC Wear)"}
 
 
 def days_label(mask: int) -> str:
@@ -126,8 +181,58 @@ def decode_alarms(data: bytes) -> list[dict] | None:
             "type": ALARM_TYPES.get(page[6], f"type {page[6]}"),
             "time": f"{unbcd(page[7]):02d}:{unbcd(page[8]):02d}",
             "days": days_label(page[9]),
+            "extra": page[10],            # 30 on a smart alarm, else 0
         })
     return out
+
+
+def decode_workout_data(data: bytes) -> dict | None:
+    """0x18 reply to a 0x17 poll (20 bytes). Layout from one 4-minute walk; units unconfirmed."""
+    if len(data) < 20 or data[0] != 0x18 or data[1] == 0xFF:
+        return None
+    return {
+        "hr": data[1],                      # 0 until the optical sensor locks (~18 s)
+        "steps": int.from_bytes(data[2:6], "little"),
+        "float_a": round(struct.unpack("<f", data[6:10])[0], 4),    # climbs 1.0, 2.0, 3.0 ...; kcal?
+        "elapsed_s": int.from_bytes(data[10:14], "little"),
+        "float_b": round(struct.unpack("<f", data[14:18])[0], 5),   # distance (km)?
+    }
+
+
+def decode_sport_records(data: bytes) -> list[dict] | None:
+    """0x5C reply: 3 header bytes, then 22-byte workout records, then `5c ff`.
+
+    Record: [date yy mm dd BCD][time HH MM SS BCD][sport][max HR][duration s u16]
+            [steps u32][calories float32][4 bytes, 0 in the one record seen].
+    """
+    if len(data) < 5 or data[0] != 0x5C:
+        return None
+    out = []
+    off = 3
+    while off + 22 <= len(data) - 2:
+        r = data[off:off + 22]
+        y, mo, d, hh, mi, ss = (unbcd(b) for b in r[:6])
+        out.append({
+            "start": f"20{y:02d}-{mo:02d}-{d:02d} {hh:02d}:{mi:02d}:{ss:02d}",
+            "sport": SPORTS.get(r[6], f"0x{r[6]:02x}"),
+            "max_hr": r[7],
+            "duration_s": u16le(r, 8),
+            "steps": u32le(r, 10),
+            "calories": round(struct.unpack("<f", r[14:18])[0], 3),
+            "tail": r[18:22].hex(),
+        })
+        off += 22
+    return out
+
+
+def decode_bp_calibration(data: bytes) -> dict | None:
+    """0x88 reply / 0x87 write: [dia-10][dia+10][sys-10][sys+10]; shown as the centre reading."""
+    if len(data) < 5 or data[0] not in (0x87, 0x88):
+        return None
+    dlo, dhi, slo, shi = data[1:5]
+    if dhi - dlo != 20 or shi - slo != 20:
+        return None
+    return {"systolic": slo + 10, "diastolic": dlo + 10}
 
 
 def decode_step_goal(data: bytes) -> dict | None:
@@ -276,6 +381,18 @@ def decode(data: bytes) -> dict:
             out["sedentary"] = sed
     elif op == 0x57:
         out["alarms"] = decode_alarms(data)
+    elif op == 0x18:
+        wk = decode_workout_data(data)
+        if wk:
+            out["workout"] = wk
+    elif op == 0x5C and data[1] != 0xFF:
+        rec = decode_sport_records(data)
+        if rec:
+            out["sport_records"] = rec
+    elif op in (0x87, 0x88):
+        bp = decode_bp_calibration(data)
+        if bp:
+            out["bp_calibration"] = bp
     elif op == 0x4B:
         goal = decode_step_goal(data)
         if goal:
@@ -886,10 +1003,16 @@ async def cmd_send(args) -> int:
 async def cmd_workout(args) -> int:
     """Start a workout on the band, poll it, then stop it - no vendor app.
 
-    Frames (inferred from a vendor-app capture): 19 01 start, 17 poll (~1/s, the
-    band answers with a 20-byte 18 frame), 19 02 pause, 19 04 stop, 19 05 state
-    (reply 19 00 idle / 19 01 + BCD start time). Ctrl-C stops the workout cleanly.
+    Frames (inferred from a vendor-app capture): 19 01 <sport> start, 17 poll (~1/s,
+    the band answers with a 20-byte 18 frame), 19 02 pause, 19 03 resume, 19 04 stop, 19 05 state
+    (reply 19 00 <last sport> idle / 19 01 + BCD start time). Ctrl-C stops the workout cleanly.
     """
+    if args.list_sports:
+        for code, name in SPORTS.items():
+            print(f"0x{code:02x}  {code:>3}  {name}")
+        return 0
+    if args.sport not in SPORTS:
+        print(f"note: sport 0x{args.sport:02x} is not in the table (the band may still accept it)")
     out = Path(args.out) if args.out else Path("captures") / time.strftime("workout_%Y%m%d_%H%M%S.jsonl")
     out.parent.mkdir(parents=True, exist_ok=True)
     last = {"body": None}
@@ -899,7 +1022,9 @@ async def cmd_workout(args) -> int:
             body = raw[1:10] + raw[11:19]            # byte 10 is a seconds counter
             if body != last["body"]:
                 last["body"] = body
-                print(f"  18 data  t={raw[10]:>4}s  {raw.hex()}")
+                w = decode_workout_data(raw)
+                print(f"  t={w['elapsed_s']:>4}s hr={w['hr']:>3} steps={w['steps']:>5} "
+                      f"a={w['float_a']} b={w['float_b']}")
         else:
             print(f"  <- {decode(raw)['kind']:<14} {raw.hex()}")
 
@@ -912,15 +1037,15 @@ async def cmd_workout(args) -> int:
         try:
             await s.send("state", frame(0x19, 5), wait=1.0)
             print(f"starting workout; polling for {args.seconds:.0f}s (Ctrl-C ends it early)")
-            await s.send("start", frame(0x19, 1), wait=0.5)
+            await s.send("start", frame(0x19, 1, args.sport), wait=0.5)
             end = time.monotonic() + args.seconds
             while time.monotonic() < end:
                 await s.send("poll", frame(0x17), wait=1.0)
         finally:
             print("stopping workout")
             try:
-                await asyncio.shield(s.send("pause", frame(0x19, 2), wait=1.0))
-                await asyncio.shield(s.send("stop", frame(0x19, 4), wait=2.0))
+                await asyncio.shield(s.send("pause", frame(0x19, 2, args.sport), wait=1.0))
+                await asyncio.shield(s.send("stop", frame(0x19, 4, args.sport), wait=2.0))
                 await asyncio.shield(s.send("state", frame(0x19, 5), wait=1.5))
                 await client.stop_notify(CHAR_NOTIFY)
             except Exception as exc:  # band may already be gone
@@ -1012,6 +1137,10 @@ def main() -> int:
     wk.add_argument("address", type=str)
     wk.add_argument("--seconds", type=float, default=600.0)
     wk.add_argument("--out", default=None)
+    wk.add_argument("--sport", type=lambda v: int(v, 0), default=0,
+                    help="sport type code (byte 2 of the 0x19 frames), e.g. 9 for walking; "
+                         "run `workout --list-sports` for the table")
+    wk.add_argument("--list-sports", action="store_true", help="print the sport code table and exit")
     wk.add_argument("--timeout", type=float, default=40.0)
     wk.set_defaults(func=cmd_workout)
 
