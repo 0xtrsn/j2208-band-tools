@@ -574,6 +574,26 @@ alarms, edited two and deleted five.
 The vendor app sends `72 00` right after every `57 00` read; it is never
 answered and is undecoded.
 
+## Unlink and factory reset (observed, partly unconfirmed)
+
+From a vendor-app capture (JCVitalPro 2.0.7.6) where the app's **unpair** was
+tapped 3 times, then **factory reset** twice, with the band **on its charger**:
+
+- **Unpair sent nothing over BLE.** The only writes in the capture were the usual
+  connect traffic. No new opcode appeared, so unpair looks app-side only (consistent with
+  it "never working"): there is no band command to replay.
+- **Factory reset is very probably `0x12`.** An empty frame, `12 00 … 00 12`, was sent
+  **exactly twice**, matching two taps, and the band echoed it back. **Unconfirmed**: the
+  band normally reboots on reset but did nothing while charging, and every history read
+  before and after returned byte-identical data, so nothing was wiped. Treat `0x12` as
+  destructive; do not send it to a band you care about. Eskara's frame-safety refuses it.
+- **While on the charger the band refuses activity commands.** `19 05` and `09 01` were
+  answered with `a9 00 … a9` instead of their usual reply, and no realtime stream started.
+  The `0x13` battery reply read `13 64 00 41 63 01`: 100%, with byte 5 = `01` where earlier
+  captures off the charger had `00`. That byte may be a charging flag (a guess).
+- **The vendor app does not delete history after a sync.** Six syncs in this capture
+  returned byte-identical `0x51`–`0x66` data.
+
 ## Not yet done
 
 - Write commands exercised so far: `0x2A` (SetAutomatic). Set-time and
