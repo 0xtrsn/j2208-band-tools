@@ -772,8 +772,11 @@ Open, in rough order of usefulness:
   are unseen. `16 08 00/01` is unexplained.
 - **Sport codes never seen:** `12`-`17`, `1c`, `21` and anything above `35`; plus whether
   `0f` appears twice in the app's list or Jump Rope was started twice.
-- **Settings never captured:** units, wrist-raise, do-not-disturb, call/message alerts, find-band,
-  camera shutter. Each is one toggle in the vendor app with a capture running.
+- **Settings.** The only ones with any evidence are those `0x04` GetDeviceInfo reports (units,
+  night mode, brightness, from the earlier SDK-derived notes). Whether this band has wrist-raise,
+  do-not-disturb, call/message alerts, find-band or a camera shutter is **unknown**: nothing in any
+  capture shows them, and neither vendor app was seen offering them. Only a toggle that actually
+  exists in an app is worth capturing (one toggle, one capture).
 - **Reminders not yet *written* by our own code:** the `0x23` alarm table and `0x25` sedentary frames
   are decoded from vendor-app captures only. Also open: whether `57 99` takes an index, whether block
   order matters on a create, and what the band sends when the sedentary alert fires.
