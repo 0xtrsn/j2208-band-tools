@@ -126,7 +126,11 @@ the V2 unit actually did.
 | `0x26` | GetSedentary | **works** — same layout as `0x25` |
 | `0x57` | alarm table | **works** — `57 00` reads, `57 99` deletes |
 | `0x03` | SetDeviceInfo | sent by the vendor app on connect; payload not decoded |
-| `0x19` | enter activity mode | sent by the vendor app on connect (`19 05`); semantics not decoded |
+| `0x12` | factory reset | **works, destructive** — wipes steps, sleep, HR, HRV, temperature, SpO2 and totals history; see [below](#factory-reset-unlink-and-workout-mode) |
+| `0x16` | workout event (notify) | `16 06 01` started, `16 06 00` ended; `16 08 xx` unknown |
+| `0x17` | workout poll | **works** — answered by `0x18` about once a second |
+| `0x18` | workout data (notify) | **works** — 20 bytes: HR, steps, elapsed seconds, two floats; `18 ff` ends a session |
+| `0x19` | workout control | **works** — `19 01/02/03/04 [sport]` start/pause/resume/stop, `19 05` state; sport table below |
 | `0x04` | GetDeviceInfo | works — units, night mode, base HR at `[9]`, brightness |
 | `0x13` | GetDeviceBatteryLevel | works — `byte[1]` = percent |
 | `0x3E` | GetDeviceName | works — ASCII from `[1]`, the 4 hex digits ending the MAC |
@@ -694,22 +698,34 @@ carries a position** (the band has no GPS: `0x5A` never answers).
 
 ## Not yet done
 
-- Write commands exercised so far: `0x2A` (SetAutomatic). Set-time and
-  personal-info frames were decoded from captured vendor-app traffic. The goal
-  write (`0x0B`) is untested. Alarm (`0x23`) and sedentary (`0x25`) frames are
-  decoded from vendor-app captures but have not been *sent by our own code* to
-  a band. Still open: what `0x72` does, whether `57 99` takes an index, whether
-  the band cares about block order on a create, and whether the sedentary alert
-  fires as described.
-- Meaning of: `0x03`, `0x19`, `0xBA`, the `0x63` header bytes, the stray first
-  byte in some sleep blocks, the totals `goal` field, and the scale of the
-  `stress` and blood-pressure fields in `0x56`.
-- `0x99` mode-byte variants — `OpenECGPPG(i, i2)` takes a second argument
-  that may be a sample rate; only `i2 = 0` was tried.
-- How far back history goes before it rolls over (~4–5 days observed, not
-  bounded precisely).
+What we own: framing and checksum, every history type, live measurements, the auto-monitoring
+intervals, sedentary and alarm tables, step goals, the factory reset, and workout mode end to end
+(start, poll, pause, resume, stop, 44 sport codes, HR/steps/time). Written and read back by our own
+code on the band: `0x2A` intervals, the `0x26`/`0x57`/`0x4B` reads, and the whole workout session.
 
-Closed off by testing: raw PPG (`0x3A`) and ECG waveform are not implemented
-on this firmware; `0x5C` sport and `0x5A` GPS return nothing; `0x190e` is
-unused vendor leftover; `0x27` is version + build date; sleep stage codes are
-deep/light/REM/awake = 1/2/3/5.
+Open, in rough order of usefulness:
+
+- **Workout floats.** `0x18` bytes 6-9 and 14-17 behave like calories (kcal) and distance (km) but
+  the units are inferred from short walks and cycling; compare against a longer walk with a known
+  distance. Whether `0x5C` (sport sessions) now holds the sessions we ran on the band is untested
+  (it answered empty before any workout). `16 08 00/01` is unexplained.
+- **Sport codes never seen:** `05`, `06`, `12`-`17`, `1c`, `21` and anything above `35`; plus whether
+  `0f` appears twice in the app's list or Jump Rope was started twice.
+- **Settings never captured:** units, wrist-raise, do-not-disturb, call/message alerts, find-band,
+  camera shutter. Each is one toggle in the vendor app with a capture running.
+- **Reminders not yet *written* by our own code:** the `0x23` alarm table and `0x25` sedentary frames
+  are decoded from vendor-app captures only. Also open: whether `57 99` takes an index, whether block
+  order matters on a create, and what the band sends when the sedentary alert fires.
+- **`0x72`:** the vendor app sends `72 00`; the band never answered it in any capture.
+- **Unknown meanings:** `0x03`, `0xBA`, the `0x63` header bytes, the stray first byte in some sleep
+  blocks, the totals `goal` field, the scale of the `stress` and blood-pressure fields in `0x56`, and
+  the byte-5 charging flag in the battery frame (seen in three captures, not tested on purpose).
+- Write commands still untested on hardware: the goal write (`0x0B`).
+- `0x99` mode-byte variants: `OpenECGPPG(i, i2)` takes a second argument that may be a sample rate;
+  only `i2 = 0` was tried.
+- How far back history goes before it rolls over (~4-5 days observed, not bounded precisely).
+
+Closed off by testing: raw PPG (`0x3A`) and ECG waveform are not implemented on this firmware;
+`0x5A` GPS returns nothing (the phone supplies location for GPS sports); the unpair button sends no
+BLE traffic at all; `0x190e` is unused vendor leftover; `0x27` is version + build date; sleep stage
+codes are deep/light/REM/awake = 1/2/3/5.
