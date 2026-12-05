@@ -76,6 +76,8 @@ OPCODE_NAMES = {
     0x26: "sedentary",
     0x4B: "step_goal",
     0x57: "alarms",
+    0x87: "set_bp_calibration",
+    0x88: "bp_calibration",
     0x5C: "sport_history",
 }
 
@@ -86,6 +88,8 @@ SPORTS = {
     0x02: "Badminton",
     0x03: "Football",
     0x04: "Tennis",
+    0x05: "Yoga",
+    0x06: "Relaxation",
     0x07: "Dancing",
     0x08: "Basketball",
     0x09: "Walking",
@@ -130,11 +134,11 @@ SPORTS = {
 
 # Opcodes `send` refuses unless --allow-destructive is given.
 DESTRUCTIVE_OPCODES = {
-    0x12: "factory reset: wipes steps, sleep, HR, HRV, temperature, SpO2 and daily-total history",
+    0x12: "12 00 factory reset (wipes steps, sleep, HR, HRV, temperature, SpO2 and totals history); 12 01 powers the band off",
 }
 
 DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]  # bit 0 = Sunday
-ALARM_TYPES = {1: "default", 2: "take medicine", 3: "drink water"}
+ALARM_TYPES = {1: "default", 2: "take medicine", 3: "drink water", 4: "smart alarm (JC Wear)"}
 
 
 def days_label(mask: int) -> str:
@@ -177,6 +181,7 @@ def decode_alarms(data: bytes) -> list[dict] | None:
             "type": ALARM_TYPES.get(page[6], f"type {page[6]}"),
             "time": f"{unbcd(page[7]):02d}:{unbcd(page[8]):02d}",
             "days": days_label(page[9]),
+            "extra": page[10],            # 30 on a smart alarm, else 0
         })
     return out
 
@@ -218,6 +223,16 @@ def decode_sport_records(data: bytes) -> list[dict] | None:
         })
         off += 22
     return out
+
+
+def decode_bp_calibration(data: bytes) -> dict | None:
+    """0x88 reply / 0x87 write: [dia-10][dia+10][sys-10][sys+10]; shown as the centre reading."""
+    if len(data) < 5 or data[0] not in (0x87, 0x88):
+        return None
+    dlo, dhi, slo, shi = data[1:5]
+    if dhi - dlo != 20 or shi - slo != 20:
+        return None
+    return {"systolic": slo + 10, "diastolic": dlo + 10}
 
 
 def decode_step_goal(data: bytes) -> dict | None:
@@ -374,6 +389,10 @@ def decode(data: bytes) -> dict:
         rec = decode_sport_records(data)
         if rec:
             out["sport_records"] = rec
+    elif op in (0x87, 0x88):
+        bp = decode_bp_calibration(data)
+        if bp:
+            out["bp_calibration"] = bp
     elif op == 0x4B:
         goal = decode_step_goal(data)
         if goal:

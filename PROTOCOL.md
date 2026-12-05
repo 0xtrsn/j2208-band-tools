@@ -126,7 +126,9 @@ the V2 unit actually did.
 | `0x26` | GetSedentary | **works** — same layout as `0x25` |
 | `0x57` | alarm table | **works** — `57 00` reads, `57 99` deletes |
 | `0x03` | SetDeviceInfo | sent by the vendor app on connect; payload not decoded |
-| `0x12` | factory reset | **works, destructive** — wipes steps, sleep, HR, HRV, temperature, SpO2 and totals history; see [below](#factory-reset-unlink-and-workout-mode) |
+| `0x12` | reset / power off | `12 00` **factory reset, destructive**: wipes steps, sleep, HR, HRV, temperature, SpO2 and totals history. `12 01` powers the band off (history kept). See [below](#factory-reset-unlink-and-workout-mode) |
+| `0x87` | SetBpCalibration | **works** (JC Wear app) — `87 [dia-10][dia+10][sys-10][sys+10]`, see [below](#blood-pressure-calibration-0x87--0x88) |
+| `0x88` | GetBpCalibration | **works** — same four bytes; `3c 50 6e 82` (120/70) before any calibration |
 | `0x16` | workout event (notify) | `16 06 01` started, `16 06 00` ended; `16 08 xx` unknown |
 | `0x17` | workout poll | **works** — answered by `0x18` about once a second |
 | `0x18` | workout data (notify) | **works** — 20 bytes: HR, steps, elapsed seconds, two floats; `18 ff` ends a session |
@@ -706,7 +708,7 @@ carries a position** (the band has no GPS: `0x5A` never answers).
 | `34` | Treadmill |
 | `35` | Spinning |
 
-  Codes not seen: `05`, `06`, `12`-`17`, `1c`, `21` and everything above `35` (probably the app's
+  Codes not seen: `12`-`17`, `1c`, `21` and everything above `35` (`05` Yoga and `06` Relaxation come from JC Wear) (probably the app's
   main-screen sports and ones it doesn't list). The list had one spot the screenshots didn't show,
   between Jump Rope and Sit-ups; `0f` was started twice, so either Jump Rope was repeated or that
   hidden entry shares the code. Indoor and GPS running are both `00`; `00` and `01` come from the
@@ -714,6 +716,46 @@ carries a position** (the band has no GPS: `0x5A` never answers).
 - The app sends `19 03` about 6 s after every start (and again after a pause), so `19 03` is
   best read as "resume / go" rather than only "resume after pause".
 - `16 08` / `16 06` are band-originated event notifications; meaning undecoded.
+
+## JC Wear app findings
+
+A second vendor app, **JC Wear**, drives the same band over the same service with Write Commands (no
+response) instead of Write Requests. It reuses every frame above and adds:
+
+### Blood-pressure calibration (`0x87` / `0x88`)
+
+`87 [dia-10][dia+10][sys-10][sys+10]` stores a reference reading as two ranges; the band acks
+`87 00 … 87`. `88 00` reads it back. Setting 119/69 wrote `87 3b 4f 6d 81`; the band's value before
+that was `88 3c 50 6e 82`, which is the same layout with 120/70. One write seen, so the ranges are
+"reading plus or minus 10" as the only fit. What the band does with it is unknown.
+
+### Smart alarm
+
+An ordinary `0x23` alarm block with **type `04`** and the byte after the day mask set to `1e` (30):
+`23 01 00 01 04 00 45 7f 1e … 23 ff` for 00:45 every day. The band acked it (`23 00 23 ee`) and `57 00`
+returned it, including the `1e`. Disabling it is the same block with the enable byte `00`. The JCVitalPro
+app only offers types 1-3. The 30 is presumably a wake window in minutes; not tested.
+
+### Power off (`12 01`)
+
+`12 01 00 … 13` powers the band off; it echoes the frame and drops the link. The day's step total
+read back after the next connect (35), so history survives, unlike `12 00`. A button press brings it back.
+
+### Exercise modes
+
+`19 01 05` is **Yoga** and `19 01 06 00 0a` is **Relaxation** (the extra bytes read as minutes, 10); the
+band answers them like any other session (`16 06 01`, `19 01 <start time>`, `18` polls, `18 ff`
+and `16 06 00` at the end). Soccer was `19 01 03`, the same code as "Football" in the JCVitalPro list.
+JC Wear polls with `17 00 00 00 00 00 00 02` (byte 7 = 2) where JCVitalPro sends all zeros; the replies
+were the same, so that byte is unexplained. Its stop frame sent sport `00` after a type-6 start, and
+the band stopped the session anyway, so the band ignores the sport byte on stop.
+
+### Time sync carries a time zone
+
+JC Wear sends `01 yy mm dd HH MM SS 00 2c 01`; the extra `00 2c 01` read as 300, which is the
+user's UTC-5 offset in minutes (sign byte `00`). JCVitalPro sends zeros there. The apps also each write
+their own `0x02` personal-info frame on every connect, so the last app to connect owns the profile the band
+uses for calories and distance.
 
 ## Not yet done
 
@@ -728,7 +770,7 @@ Open, in rough order of usefulness:
   byte and the four trailing zero bytes need more records (try a cycling or walking session, and
   read `0x5C` after each). Several sessions in one read, and whether the stored list ever fills,
   are unseen. `16 08 00/01` is unexplained.
-- **Sport codes never seen:** `05`, `06`, `12`-`17`, `1c`, `21` and anything above `35`; plus whether
+- **Sport codes never seen:** `12`-`17`, `1c`, `21` and anything above `35`; plus whether
   `0f` appears twice in the app's list or Jump Rope was started twice.
 - **Settings never captured:** units, wrist-raise, do-not-disturb, call/message alerts, find-band,
   camera shutter. Each is one toggle in the vendor app with a capture running.
@@ -740,6 +782,7 @@ Open, in rough order of usefulness:
   blocks, the totals `goal` field, the scale of the `stress` and blood-pressure fields in `0x56`, and
   the byte-5 charging flag in the battery frame (seen in three captures, not tested on purpose).
 - Write commands still untested on hardware: the goal write (`0x0B`).
+- JC Wear leftovers: the `17` poll's byte 7, the smart alarm's wake window (30), what the band does with the blood-pressure ranges, and the other JC Wear exercise modes.
 - `0x99` mode-byte variants: `OpenECGPPG(i, i2)` takes a second argument that may be a sample rate;
   only `i2 = 0` was tried.
 - How far back history goes before it rolls over (~4-5 days observed, not bounded precisely).
