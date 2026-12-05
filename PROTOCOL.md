@@ -611,13 +611,25 @@ carries a position** (the band has no GPS: `0x5A` never answers).
 
 - `19 01` starts a session. The band replies `19 01 [yy mm dd HH MM SS BCD]`, the session's start
   time, plus `16 06 01` and `16 08 00` events.
-- `19 02` and `19 04` were sent later in each session (the app's pause/stop taps; which is which
-  was not labelled). Each is answered `19 01 …`; `19 04` is followed by `16 06 00`.
-- `19 05` is the on-connect query already described; reply `19 00 … 19`.
-- While a session runs the app polls `17 00 … 17` about once a second and the band answers `18`
-  frames. Byte 10 counts up with elapsed seconds (14 at +14 s, 27 at +27 s); the session ends with
-  `18 ff … 17`. The other fields stayed zero in a stationary test, so step, heart-rate and distance
-  fields (if any) are undecoded.
+- `19 02` pauses and `19 04` stops (the app's pause then long-press-stop taps). Both are answered
+  `19 01`; `19 04` is also followed by `18 ff … 17` and `16 06 00`. After that `19 05` answers
+  `19 00` (idle). Resume is probably `19 03` (untested). The same start/poll/pause/stop sequence
+  sent from `j2208.py workout` with no vendor app worked on the band.
+- While a session runs, `17 00 … 17` about once a second is answered by a 20-byte `18` frame
+  (last byte is the sum checksum):
+
+  | bytes | meaning |
+  |---|---|
+  | 1 | heart rate, bpm (0 for the first ~18 s while the sensor locks, then 66-90 in the test) |
+  | 2-5 | step count, u32 LE (0 → 19 over a short walk) |
+  | 6-9 | float32 LE, grows with steps (0.398 → 0.637 as steps went 14 → 19): calories, kcal (unconfirmed) |
+  | 10-13 | elapsed seconds, u32 LE |
+  | 14-17 | float32 LE, 0.00708 once steps reached 14, then unchanged: distance, km (unconfirmed) |
+
+  A longer, steadier walk is needed to pin the two floats' units. The band keeps no GPS: nothing
+  in these frames is a position.
+- The start frame the app sent was `19 01` with all other bytes zero. Whether byte 2 selects the
+  sport (the app offered several) is untested; `workout --sport N` exists to try it.
 - `16 08` / `16 06` are band-originated event notifications; meaning undecoded.
 
 ## Not yet done

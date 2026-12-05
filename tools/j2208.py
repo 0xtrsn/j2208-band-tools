@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import csv
 import json
+import struct
 import sys
 import time
 from datetime import datetime, timezone
@@ -128,6 +129,19 @@ def decode_alarms(data: bytes) -> list[dict] | None:
             "days": days_label(page[9]),
         })
     return out
+
+
+def decode_workout_data(data: bytes) -> dict | None:
+    """0x18 reply to a 0x17 poll (20 bytes). Layout from one 4-minute walk; units unconfirmed."""
+    if len(data) < 20 or data[0] != 0x18 or data[1] == 0xFF:
+        return None
+    return {
+        "hr": data[1],                      # 0 until the optical sensor locks (~18 s)
+        "steps": int.from_bytes(data[2:6], "little"),
+        "float_a": round(struct.unpack("<f", data[6:10])[0], 4),    # grows with steps; kcal?
+        "elapsed_s": int.from_bytes(data[10:14], "little"),
+        "float_b": round(struct.unpack("<f", data[14:18])[0], 5),   # distance (km)?
+    }
 
 
 def decode_step_goal(data: bytes) -> dict | None:
@@ -276,6 +290,10 @@ def decode(data: bytes) -> dict:
             out["sedentary"] = sed
     elif op == 0x57:
         out["alarms"] = decode_alarms(data)
+    elif op == 0x18:
+        wk = decode_workout_data(data)
+        if wk:
+            out["workout"] = wk
     elif op == 0x4B:
         goal = decode_step_goal(data)
         if goal:
@@ -899,7 +917,9 @@ async def cmd_workout(args) -> int:
             body = raw[1:10] + raw[11:19]            # byte 10 is a seconds counter
             if body != last["body"]:
                 last["body"] = body
-                print(f"  18 data  t={raw[10]:>4}s  {raw.hex()}")
+                w = decode_workout_data(raw)
+                print(f"  t={w['elapsed_s']:>4}s hr={w['hr']:>3} steps={w['steps']:>5} "
+                      f"a={w['float_a']} b={w['float_b']}")
         else:
             print(f"  <- {decode(raw)['kind']:<14} {raw.hex()}")
 
@@ -912,7 +932,7 @@ async def cmd_workout(args) -> int:
         try:
             await s.send("state", frame(0x19, 5), wait=1.0)
             print(f"starting workout; polling for {args.seconds:.0f}s (Ctrl-C ends it early)")
-            await s.send("start", frame(0x19, 1), wait=0.5)
+            await s.send("start", frame(0x19, 1, args.sport) if args.sport else frame(0x19, 1), wait=0.5)
             end = time.monotonic() + args.seconds
             while time.monotonic() < end:
                 await s.send("poll", frame(0x17), wait=1.0)
@@ -1012,6 +1032,8 @@ def main() -> int:
     wk.add_argument("address", type=str)
     wk.add_argument("--seconds", type=float, default=600.0)
     wk.add_argument("--out", default=None)
+    wk.add_argument("--sport", type=int, default=0,
+                    help="experimental: put this value in byte 2 of the start frame (0 = what the app sent)")
     wk.add_argument("--timeout", type=float, default=40.0)
     wk.set_defaults(func=cmd_workout)
 
